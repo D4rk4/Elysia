@@ -7,6 +7,7 @@ pub struct Fat32Reader<T: Fat32Operations> {
     fs: Arc<T>,
     root: Cluster,
     max_sz: u64,
+    allow_fixed_root: bool,
 }
 
 impl<T: Fat32Operations> Clone for Fat32Reader<T> {
@@ -15,13 +16,28 @@ impl<T: Fat32Operations> Clone for Fat32Reader<T> {
             fs: self.fs.clone(),
             root: self.root,
             max_sz: self.max_sz,
+            allow_fixed_root: self.allow_fixed_root,
         }
     }
 }
 
 impl<T: Fat32Operations> Fat32Reader<T> {
     pub fn new(fs: Arc<T>, root: Cluster, max_sz: u64) -> Self {
-        Self { fs, root, max_sz }
+        Self {
+            fs,
+            root,
+            max_sz,
+            allow_fixed_root: false,
+        }
+    }
+
+    pub fn new_dir(fs: Arc<T>, root: Cluster, max_sz: u64) -> Self {
+        Self {
+            fs,
+            root,
+            max_sz,
+            allow_fixed_root: true,
+        }
     }
 
     pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -39,9 +55,35 @@ impl<T: Fat32Operations> Fat32Reader<T> {
         let buf = &mut buf[..bytes_to_read];
         let mut total_bytes_read = 0;
 
-        let bpc = self.fs.bytes_per_cluster();
         let sector_size = self.fs.sector_size();
-        if bpc == 0 || sector_size == 0 {
+        if sector_size == 0 {
+            return Err(elysia_core::error::FsError::InvalidFs.into());
+        }
+
+        if self.allow_fixed_root
+            && let Some((start_sec, end_sec, _)) = self.fs.fixed_root_sectors(self.root)
+        {
+            let start_sector_idx = (offset / sector_size as u64) as usize;
+            let mut offset_in_sec = (offset % sector_size as u64) as usize;
+            for sector in start_sec.sectors_until(end_sec).skip(start_sector_idx) {
+                if total_bytes_read >= bytes_to_read {
+                    break;
+                }
+                let bytes_read = self
+                    .fs
+                    .read_sector(sector, offset_in_sec, &mut buf[total_bytes_read..])
+                    .await?;
+                if bytes_read == 0 {
+                    break;
+                }
+                total_bytes_read += bytes_read;
+                offset_in_sec = 0;
+            }
+            return Ok(total_bytes_read);
+        }
+
+        let bpc = self.fs.bytes_per_cluster();
+        if bpc == 0 {
             return Err(elysia_core::error::FsError::InvalidFs.into());
         }
 

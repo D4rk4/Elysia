@@ -436,25 +436,20 @@ fn probe_partitions_for(
     if dev.read_sectors_sync(0, &mut mbr).is_err() {
         return Vec::new();
     }
-    if gpt::validate_protective_mbr(&mbr).is_err() {
-        return Vec::new();
-    }
-    let Some(table) = try_read_gpt_table(dev, 1, gpt::GptHeaderSource::Primary)
-        .or_else(|| try_read_gpt_table(dev, num_lbas - 1, gpt::GptHeaderSource::Backup))
-    else {
-        return Vec::new();
-    };
     let disk_letter = (b'a' + (disk_idx as u8).min(25)) as char;
+    let table = if gpt::validate_protective_mbr(&mbr).is_ok() {
+        try_read_gpt_table(dev, 1, gpt::GptHeaderSource::Primary)
+            .or_else(|| try_read_gpt_table(dev, num_lbas - 1, gpt::GptHeaderSource::Backup))
+    } else {
+        None
+    };
     let mut out = Vec::new();
-    for part in table.partitions {
-        if part.last_lba >= num_lbas || part.lba_count().is_none() {
-            continue;
-        }
+    for part in gpt::partition_descriptors(table, &mbr, num_lbas) {
         let Some(part_num) = part.slot_index.checked_add(1) else {
             continue;
         };
         let dev_name = format!("vd{disk_letter}{part_num}");
-        let size_mib = part.size_bytes(lba_size).map_or(0, |b| b / (1024 * 1024));
+        let size_mib = part.size_mib(lba_size);
         info!(
             "virtio-blk: partition {dev_name} (lba {}..={}, {size_mib} MiB, kind={:?})",
             part.first_lba, part.last_lba, part.kind
