@@ -1,15 +1,20 @@
 //! Pure-safe Linux `mount(2)` flags, filesystem alias normalization, and ZFS
 //! mount option validation and formatting.
 
-#![no_std]
+#![cfg_attr(not(loom), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use bitflags::bitflags;
+#[cfg(not(loom))]
+use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU64, Ordering};
 
 bitflags! {
     /// Linux `mount(2)` flag bitmask.
@@ -95,6 +100,16 @@ pub enum MountAction {
 
 /// Hard cap on mount table entries preventing unbounded mount DoS (`CWE-400`).
 pub const MAX_MOUNTS: usize = 1024;
+/// Linux `DEVPTS_SUPER_MAGIC` reported by `devpts` pseudo-filesystem.
+pub const DEVPTS_MAGIC: u64 = 0x1CD1;
+/// Maximum simultaneously allocated pseudo-terminal slots in `devpts`.
+pub const DEVPTS_MAX_PTYS: u32 = 1024;
+/// Linux `RAMFS_MAGIC` reported by bounded `ramfs` mounts (e.g. `/run/keys`).
+pub const RAMFS_MAGIC: u64 = 0x8584_58F6;
+/// Default byte ceiling for bounded `ramfs` mounts (16 MiB).
+pub const RAMFS_DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Default inode ceiling for bounded `ramfs` mounts.
+pub const RAMFS_MAX_INODES: u64 = 4096;
 /// Locked read-only bit (`MNT_LOCK_READONLY`).
 pub const MNT_LOCK_READONLY: u64 = 0x01;
 /// Locked nosuid bit (`MNT_LOCK_NOSUID`).
@@ -182,6 +197,131 @@ pub enum MountError {
     LockedFlagViolation,
     /// Bind mount would attach a directory onto itself or a descendant (`EINVAL`).
     BindCycle,
+    /// Bounded `ramfs` byte or inode quota exhausted (`ENOSPC`).
+    QuotaExceeded,
+}
+
+/// Returns effective mount flags after applying user-namespace security coercions.
+///
+/// Inside a user namespace Linux always forces `MS_NOSUID` on newly created
+/// mounts instead of failing the mount syscall, and locks `MNT_LOCK_NOSUID`.
+#[must_use]
+pub const fn effective_mount_flags(flags: MountFlags, in_user_ns: bool) -> MountFlags {
+    if in_user_ns {
+        flags.union(MountFlags::MS_NOSUID)
+    } else {
+        flags
+    }
+}
+
+/// Computes the `MNT_LOCK_*` bitmask locked when a mount is created inside a user namespace.
+#[must_use]
+pub const fn lock_mask_for_user_ns(flags: MountFlags, in_user_ns: bool) -> u64 {
+    if !in_user_ns {
+        return 0;
+    }
+    let mut locked = 0u64;
+    if flags.contains(MountFlags::MS_RDONLY) {
+        locked |= MNT_LOCK_READONLY;
+    }
+    if flags.contains(MountFlags::MS_NOSUID) {
+        locked |= MNT_LOCK_NOSUID;
+    }
+    if flags.contains(MountFlags::MS_NODEV) {
+        locked |= MNT_LOCK_NODEV;
+    }
+    if flags.contains(MountFlags::MS_NOEXEC) {
+        locked |= MNT_LOCK_NOEXEC;
+    }
+    if flags.contains(MountFlags::MS_NOATIME) {
+        locked |= MNT_LOCK_ATIME;
+    }
+    locked
+}
+
+/// Per-mount `(MountFlags, locked_mask)` security state table keyed by `(fs_id, inode_id)`.
+#[derive(Clone, Debug, Default)]
+pub struct MountSecurityTable {
+    entries: BTreeMap<(u64, u64), (MountFlags, u64)>,
+}
+
+impl MountSecurityTable {
+    /// Creates an empty [`MountSecurityTable`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Records effective flags and user-namespace locks for a mount point.
+    pub fn record_mount(
+        &mut self,
+        key: (u64, u64),
+        flags: MountFlags,
+        in_user_ns: bool,
+    ) -> Result<(), MountError> {
+        if !self.entries.contains_key(&key) {
+            validate_mount_table_insert(self.entries.len())?;
+        }
+        let effective = effective_mount_flags(flags, in_user_ns);
+        let locked = lock_mask_for_user_ns(effective, in_user_ns);
+        self.entries.insert(key, (effective, locked));
+        Ok(())
+    }
+
+    /// Validates and applies a remount against the real stored `(flags, locked)` pair.
+    ///
+    /// When `key` has no recorded entry (for example an early boot mount), an
+    /// in-user-ns remount fails closed as `(MS_NOSUID, MNT_LOCK_NOSUID)` while
+    /// an initial-namespace remount starts from `(empty, 0)`.
+    pub fn remount(
+        &mut self,
+        key: (u64, u64),
+        requested: MountFlags,
+        has_cap_sys_admin: bool,
+        in_user_ns: bool,
+    ) -> Result<MountFlags, MountError> {
+        let (current, locked) = self.entries.get(&key).copied().unwrap_or(if in_user_ns {
+            (MountFlags::MS_NOSUID, MNT_LOCK_NOSUID)
+        } else {
+            (MountFlags::empty(), 0)
+        });
+        validate_suid_remount(locked, current, requested, has_cap_sys_admin, in_user_ns)?;
+        if !self.entries.contains_key(&key) {
+            validate_mount_table_insert(self.entries.len())?;
+        }
+        let new_locked = locked | lock_mask_for_user_ns(requested, in_user_ns);
+        self.entries.insert(key, (requested, new_locked));
+        Ok(requested)
+    }
+
+    /// Returns stored `(MountFlags, locked_mask)` for `key`, if recorded.
+    #[must_use]
+    pub fn get(&self, key: (u64, u64)) -> Option<(MountFlags, u64)> {
+        self.entries.get(&key).copied()
+    }
+
+    /// Returns `true` when `key` has `MS_NOSUID` set.
+    #[must_use]
+    pub fn is_nosuid(&self, key: (u64, u64)) -> bool {
+        self.entries
+            .get(&key)
+            .is_some_and(|(f, _)| f.contains(MountFlags::MS_NOSUID))
+    }
+
+    /// Returns `true` when `key` has `MS_NOEXEC` set.
+    #[must_use]
+    pub fn is_noexec(&self, key: (u64, u64)) -> bool {
+        self.entries
+            .get(&key)
+            .is_some_and(|(f, _)| f.contains(MountFlags::MS_NOEXEC))
+    }
+
+    /// Removes stored state for an unmounted `key`.
+    pub fn remove(&mut self, key: (u64, u64)) {
+        self.entries.remove(&key);
+    }
 }
 
 /// Validates that inserting one more mount keeps the table within [`MAX_MOUNTS`].
@@ -396,6 +536,242 @@ pub const fn apply_mount_setattr(
     Ok(next)
 }
 
+/// Returns `true` when `fs_type` should be ignored on `MS_REMOUNT` (`NULL`, `""`, or `"none"`).
+#[must_use]
+pub fn is_remount_fstype_agnostic(fs_type: Option<&str>) -> bool {
+    matches!(fs_type, None | Some("") | Some("none"))
+}
+
+/// Returns `true` when a mount with `flags` is permitted to enable SUID semantics.
+///
+/// Mounts carrying `MS_NOSUID` are always permitted. Clearing `MS_NOSUID` (for
+/// example NixOS `run-wrappers.mount` needed by `UsePAM = true`) requires
+/// `CAP_SYS_ADMIN` in the initial user namespace.
+#[must_use]
+pub const fn allows_suid_mount(
+    flags: MountFlags,
+    has_cap_sys_admin: bool,
+    in_user_ns: bool,
+) -> bool {
+    flags.contains(MountFlags::MS_NOSUID) || (has_cap_sys_admin && !in_user_ns)
+}
+
+/// Validates a remount request against both `MNT_LOCK_*` monotonicity and
+/// privilege requirements for clearing `MS_NOSUID`.
+pub const fn validate_suid_remount(
+    locked: u64,
+    current: MountFlags,
+    requested: MountFlags,
+    has_cap_sys_admin: bool,
+    in_user_ns: bool,
+) -> Result<(), MountError> {
+    if let Err(err) = validate_remount_flags(locked, current, requested) {
+        return Err(err);
+    }
+    if current.contains(MountFlags::MS_NOSUID)
+        && !requested.contains(MountFlags::MS_NOSUID)
+        && !(has_cap_sys_admin && !in_user_ns)
+    {
+        return Err(MountError::PermissionDenied);
+    }
+    Ok(())
+}
+
+/// Bounded byte and inode accounting state for quota-capped `ramfs` mounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamfsQuota {
+    max_bytes: u64,
+    used_bytes: u64,
+    max_inodes: u64,
+    used_inodes: u64,
+}
+
+impl RamfsQuota {
+    /// Creates a new empty quota tracker bounded by `max_bytes` and `max_inodes`.
+    #[must_use]
+    pub const fn new(max_bytes: u64, max_inodes: u64) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            max_inodes,
+            used_inodes: 0,
+        }
+    }
+
+    /// Creates a tracker configured with [`RAMFS_DEFAULT_MAX_BYTES`] and [`RAMFS_MAX_INODES`].
+    #[must_use]
+    pub const fn default_bounded() -> Self {
+        Self::new(RAMFS_DEFAULT_MAX_BYTES, RAMFS_MAX_INODES)
+    }
+
+    /// Attempts to reserve `bytes`, failing with [`MountError::QuotaExceeded`]
+    /// on overflow or cap violation.
+    pub const fn try_alloc_bytes(&mut self, bytes: u64) -> Result<(), MountError> {
+        let Some(next) = self.used_bytes.checked_add(bytes) else {
+            return Err(MountError::QuotaExceeded);
+        };
+        if next > self.max_bytes {
+            return Err(MountError::QuotaExceeded);
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+
+    /// Releases up to `bytes` of accounted memory (saturating at zero).
+    pub const fn free_bytes(&mut self, bytes: u64) {
+        self.used_bytes = self.used_bytes.saturating_sub(bytes);
+    }
+
+    /// Attempts to reserve one inode slot within `max_inodes`.
+    pub const fn try_alloc_inode(&mut self) -> Result<(), MountError> {
+        let Some(next) = self.used_inodes.checked_add(1) else {
+            return Err(MountError::QuotaExceeded);
+        };
+        if next > self.max_inodes {
+            return Err(MountError::QuotaExceeded);
+        }
+        self.used_inodes = next;
+        Ok(())
+    }
+
+    /// Releases one accounted inode slot (saturating at zero).
+    pub const fn free_inode(&mut self) {
+        self.used_inodes = self.used_inodes.saturating_sub(1);
+    }
+
+    /// Returns currently reserved bytes.
+    #[must_use]
+    pub const fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    /// Returns currently reserved inodes.
+    #[must_use]
+    pub const fn used_inodes(&self) -> u64 {
+        self.used_inodes
+    }
+}
+
+/// Lock-free atomic quota tracker for concurrent bounded `ramfs` operations.
+pub struct AtomicRamfsQuota {
+    max_bytes: u64,
+    used_bytes: AtomicU64,
+    max_inodes: u64,
+    used_inodes: AtomicU64,
+}
+
+impl AtomicRamfsQuota {
+    /// Creates an empty atomic quota tracker bounded by `max_bytes` and `max_inodes`.
+    #[cfg(not(loom))]
+    #[must_use]
+    pub const fn new(max_bytes: u64, max_inodes: u64) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicU64::new(0),
+            max_inodes,
+            used_inodes: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates an empty atomic quota tracker bounded by `max_bytes` and `max_inodes`.
+    #[cfg(loom)]
+    #[must_use]
+    pub fn new(max_bytes: u64, max_inodes: u64) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicU64::new(0),
+            max_inodes,
+            used_inodes: AtomicU64::new(0),
+        }
+    }
+
+    /// Atomically reserves `bytes`, rejecting overflow or cap overrun.
+    pub fn try_alloc_bytes(&self, bytes: u64) -> Result<(), MountError> {
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes).ok_or(MountError::QuotaExceeded)?;
+            if next > self.max_bytes {
+                return Err(MountError::QuotaExceeded);
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically releases up to `bytes` (saturating at zero).
+    pub fn free_bytes(&self, bytes: u64) {
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically reserves one inode slot within `max_inodes`.
+    pub fn try_alloc_inode(&self) -> Result<(), MountError> {
+        let mut cur = self.used_inodes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(1).ok_or(MountError::QuotaExceeded)?;
+            if next > self.max_inodes {
+                return Err(MountError::QuotaExceeded);
+            }
+            match self.used_inodes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically releases one inode slot (saturating at zero).
+    pub fn free_inode(&self) {
+        let mut cur = self.used_inodes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.used_inodes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Returns currently reserved bytes.
+    #[must_use]
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns currently reserved inodes.
+    #[must_use]
+    pub fn used_inodes(&self) -> u64 {
+        self.used_inodes.load(Ordering::Acquire)
+    }
+}
+
 /// Detects whether bind-mounting `src_path` onto `dst_path` would create a
 /// self-bind or parent-onto-descendant cycle (normalizing trailing slashes).
 #[must_use]
@@ -440,6 +816,8 @@ pub fn normalize_fs_name(name: &str) -> &str {
     match name {
         "proc" => "procfs",
         "devtmpfs" => "devfs",
+        "devpts" => "devpts",
+        "ramfs" => "ramfs",
         "sysfs" => "sysfs",
         "cgroup2" => "cgroupfs",
         "ext4" => "ext4fs",
@@ -447,6 +825,16 @@ pub fn normalize_fs_name(name: &str) -> &str {
         "squashfs" => "squashfs",
         "overlayfs" => "overlay",
         s => s,
+    }
+}
+
+/// Resolves a normalized filesystem name onto the registered VFS driver name
+/// (mapping bounded `ramfs` onto `tmpfs`).
+#[must_use]
+pub fn resolve_driver_name(name: &str) -> &str {
+    match normalize_fs_name(name) {
+        "ramfs" => "tmpfs",
+        other => other,
     }
 }
 
@@ -485,7 +873,7 @@ pub fn format_zfs_mount_options(
     Ok((!assembled.is_empty()).then_some(assembled))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -513,7 +901,126 @@ mod tests {
         assert_eq!(normalize_fs_name("fat16"), "fat32fs");
         assert_eq!(normalize_fs_name("msdos"), "fat32fs");
         assert_eq!(normalize_fs_name("overlayfs"), "overlay");
+        assert_eq!(normalize_fs_name("devpts"), "devpts");
+        assert_eq!(normalize_fs_name("ramfs"), "ramfs");
         assert_eq!(normalize_fs_name("zfs"), "zfs");
+    }
+
+    #[test]
+    fn remount_fstype_suid_and_ramfs_quota() {
+        assert!(is_remount_fstype_agnostic(None));
+        assert!(is_remount_fstype_agnostic(Some("")));
+        assert!(is_remount_fstype_agnostic(Some("none")));
+        assert!(!is_remount_fstype_agnostic(Some("tmpfs")));
+        assert!(!is_remount_fstype_agnostic(Some("ext4")));
+
+        assert!(allows_suid_mount(MountFlags::MS_NOSUID, false, true));
+        assert!(allows_suid_mount(MountFlags::empty(), true, false));
+        assert!(!allows_suid_mount(MountFlags::empty(), false, false));
+        assert!(!allows_suid_mount(MountFlags::empty(), true, true));
+
+        assert_eq!(
+            validate_suid_remount(0, MountFlags::MS_NOSUID, MountFlags::empty(), true, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_suid_remount(0, MountFlags::MS_NOSUID, MountFlags::empty(), false, false),
+            Err(MountError::PermissionDenied)
+        );
+        assert_eq!(
+            validate_suid_remount(0, MountFlags::MS_NOSUID, MountFlags::empty(), true, true),
+            Err(MountError::PermissionDenied)
+        );
+        assert_eq!(
+            validate_suid_remount(
+                MNT_LOCK_NOSUID,
+                MountFlags::MS_NOSUID,
+                MountFlags::empty(),
+                true,
+                false
+            ),
+            Err(MountError::LockedFlagViolation)
+        );
+
+        let mut q = RamfsQuota::new(100, 2);
+        assert_eq!(q.try_alloc_bytes(60), Ok(()));
+        assert_eq!(q.try_alloc_bytes(41), Err(MountError::QuotaExceeded));
+        assert_eq!(q.try_alloc_bytes(u64::MAX), Err(MountError::QuotaExceeded));
+        assert_eq!(q.used_bytes(), 60);
+        q.free_bytes(80);
+        assert_eq!(q.used_bytes(), 0);
+        assert_eq!(q.try_alloc_inode(), Ok(()));
+        assert_eq!(q.try_alloc_inode(), Ok(()));
+        assert_eq!(q.try_alloc_inode(), Err(MountError::QuotaExceeded));
+        q.free_inode();
+        q.free_inode();
+        q.free_inode();
+        assert_eq!(q.used_inodes(), 0);
+
+        let aq = AtomicRamfsQuota::new(64, 1);
+        assert_eq!(aq.try_alloc_bytes(40), Ok(()));
+        assert_eq!(aq.try_alloc_bytes(25), Err(MountError::QuotaExceeded));
+        aq.free_bytes(40);
+        assert_eq!(aq.used_bytes(), 0);
+        assert_eq!(aq.try_alloc_inode(), Ok(()));
+        assert_eq!(aq.try_alloc_inode(), Err(MountError::QuotaExceeded));
+        aq.free_inode();
+        assert_eq!(aq.used_inodes(), 0);
+    }
+
+    #[test]
+    fn mount_security_table_enforces_locked_nosuid_even_for_cap_sys_admin() {
+        let mut tbl = MountSecurityTable::new();
+        let key = (7, 42);
+        let init_flags = MountFlags::MS_NOSUID | MountFlags::MS_NOEXEC;
+        tbl.record_mount(key, init_flags, true)
+            .expect("record userns mount");
+        assert!(tbl.is_nosuid(key));
+        assert!(tbl.is_noexec(key));
+        assert_eq!(
+            tbl.get(key).expect("entry").1,
+            MNT_LOCK_NOSUID | MNT_LOCK_NOEXEC
+        );
+        // Even CAP_SYS_ADMIN in init user-ns cannot clear a locked MNT_LOCK_NOSUID bit.
+        assert_eq!(
+            tbl.remount(key, MountFlags::MS_NOEXEC, true, false),
+            Err(MountError::LockedFlagViolation)
+        );
+        assert!(tbl.is_nosuid(key));
+        // Adding MS_RDONLY while preserving locked bits succeeds and updates stored flags.
+        let updated = tbl
+            .remount(key, init_flags | MountFlags::MS_RDONLY, true, false)
+            .expect("tighten remount");
+        assert!(updated.contains(MountFlags::MS_RDONLY));
+        assert!(tbl.is_nosuid(key));
+
+        // Unlocked init-ns mount allows CAP_SYS_ADMIN in init user-ns to clear MS_NOSUID.
+        let key2 = (8, 1);
+        tbl.record_mount(key2, MountFlags::MS_NOSUID, false)
+            .expect("record init mount");
+        assert_eq!(
+            tbl.remount(key2, MountFlags::empty(), false, false),
+            Err(MountError::PermissionDenied)
+        );
+        assert_eq!(
+            tbl.remount(key2, MountFlags::empty(), true, false),
+            Ok(MountFlags::empty())
+        );
+        assert!(!tbl.is_nosuid(key2));
+        tbl.remove(key2);
+        assert_eq!(tbl.get(key2), None);
+
+        // Inside a user namespace, flags=0 (e.g. unprivileged overlay) succeeds
+        // with MS_NOSUID forced and MNT_LOCK_NOSUID locked.
+        let key3 = (9, 3);
+        tbl.record_mount(key3, MountFlags::empty(), true)
+            .expect("record userns overlay flags=0");
+        assert!(tbl.is_nosuid(key3));
+        assert_eq!(tbl.get(key3).expect("entry3").1, MNT_LOCK_NOSUID);
+        assert_eq!(
+            tbl.remount(key3, MountFlags::empty(), true, false),
+            Err(MountError::LockedFlagViolation)
+        );
     }
 
     #[test]
@@ -695,5 +1202,124 @@ mod kani_proofs {
                 assert!((next & MOUNT_ATTR_NOEXEC) != 0);
             }
         }
+    }
+
+    #[kani::proof]
+    fn kani_allows_suid_mount_requires_init_cap() {
+        let flags = MountFlags::from_bits_truncate(kani::any::<u64>());
+        let has_cap: bool = kani::any();
+        let in_user_ns: bool = kani::any();
+        let ok = allows_suid_mount(flags, has_cap, in_user_ns);
+        if !flags.contains(MountFlags::MS_NOSUID) && (!has_cap || in_user_ns) {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_validate_suid_remount_rejects_unprivileged_clear() {
+        let locked: u64 = kani::any();
+        let cur = MountFlags::from_bits_truncate(kani::any::<u64>());
+        let req = MountFlags::from_bits_truncate(kani::any::<u64>());
+        let has_cap: bool = kani::any();
+        let in_user_ns: bool = kani::any();
+        if validate_suid_remount(locked, cur, req, has_cap, in_user_ns).is_ok()
+            && cur.contains(MountFlags::MS_NOSUID)
+            && !req.contains(MountFlags::MS_NOSUID)
+        {
+            assert!(has_cap && !in_user_ns);
+            assert!((locked & MNT_LOCK_NOSUID) == 0);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_ramfs_quota_never_overflows_or_exceeds_cap() {
+        let max_b: u64 = kani::any();
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let mut q = RamfsQuota::new(max_b, 4);
+        if q.try_alloc_bytes(a).is_ok() {
+            assert!(q.used_bytes() <= max_b);
+            if q.try_alloc_bytes(b).is_ok() {
+                assert!(q.used_bytes() <= max_b);
+                assert!(q.used_bytes() >= a);
+            } else {
+                assert_eq!(q.used_bytes(), a);
+            }
+        } else {
+            assert_eq!(q.used_bytes(), 0);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_lock_mask_for_user_ns_locks_nosuid() {
+        let flags = MountFlags::from_bits_truncate(kani::any::<u64>());
+        let in_user_ns: bool = kani::any();
+        let locked = lock_mask_for_user_ns(flags, in_user_ns);
+        if in_user_ns && flags.contains(MountFlags::MS_NOSUID) {
+            assert!((locked & MNT_LOCK_NOSUID) != 0);
+            let req = MountFlags::from_bits_truncate(kani::any::<u64>());
+            if !req.contains(MountFlags::MS_NOSUID) {
+                assert_eq!(
+                    validate_suid_remount(locked, flags, req, true, false),
+                    Err(MountError::LockedFlagViolation)
+                );
+            }
+        }
+        if !in_user_ns {
+            assert_eq!(locked, 0);
+        }
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::thread;
+
+    #[test]
+    fn loom_ramfs_quota_bytes_never_oversubscribes() {
+        loom::model(|| {
+            let q = Arc::new(AtomicRamfsQuota::new(100, 4));
+            let q1 = Arc::clone(&q);
+            let q2 = Arc::clone(&q);
+            let t1 = thread::spawn(move || q1.try_alloc_bytes(60).is_ok());
+            let t2 = thread::spawn(move || q2.try_alloc_bytes(60).is_ok());
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+            assert!(r1 ^ r2);
+            assert_eq!(q.used_bytes(), 60);
+            q.free_bytes(60);
+            assert_eq!(q.used_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_ramfs_quota_inode_cas_exact() {
+        loom::model(|| {
+            let q = Arc::new(AtomicRamfsQuota::new(1024, 1));
+            let q1 = Arc::clone(&q);
+            let q2 = Arc::clone(&q);
+            let t1 = thread::spawn(move || {
+                if q1.try_alloc_inode().is_ok() {
+                    q1.free_inode();
+                    true
+                } else {
+                    false
+                }
+            });
+            let t2 = thread::spawn(move || {
+                if q2.try_alloc_inode().is_ok() {
+                    q2.free_inode();
+                    true
+                } else {
+                    false
+                }
+            });
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+            assert!(r1 || r2);
+            assert_eq!(q.used_inodes(), 0);
+        });
     }
 }

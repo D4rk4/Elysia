@@ -40,9 +40,11 @@ pub fn register_fs_drivers() {
     dm.insert_driver(Arc::new(Fat32FsDriver::new()));
     dm.insert_driver(Arc::new(SquashFsDriver::new()));
     dm.insert_driver(Arc::new(DevFsDriver::new()));
+    dm.insert_driver(Arc::new(DevFsDriver::devpts()));
     dm.insert_driver(Arc::new(ProcFsDriver::new()));
     dm.insert_driver(Arc::new(SysFsDriver::new()));
     dm.insert_driver(Arc::new(TmpFsDriver::new()));
+    dm.insert_driver(Arc::new(TmpFsDriver::ramfs()));
     dm.insert_driver(Arc::new(CgroupFsDriver::new()));
     dm.insert_driver(Arc::new(ZfsDriver::new()));
     dm.insert_driver(Arc::new(BcachefsFsDriver::new()));

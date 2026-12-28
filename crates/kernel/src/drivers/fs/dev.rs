@@ -11,22 +11,20 @@ use elysia_lib::{
 };
 use log::warn;
 
-use crate::{
-    arch::ArchImpl,
-    drivers::{Driver, FilesystemDriver},
-    sync::OnceLock,
-};
+use crate::{arch::ArchImpl, drivers::Driver, fs::FilesystemDriver, sync::OnceLock};
 
-/// In-memory `devfs` bound to the kernel's CPU interrupt-save ops.
 pub type DevFs = fs_dev::DevFs<ArchImpl>;
 
-/// The driver for the `devfs` filesystem itself.
-pub struct DevFsDriver {}
+pub struct DevFsDriver(bool);
 
 impl DevFsDriver {
     #[must_use]
     pub fn new() -> Self {
-        Self {}
+        Self(false)
+    }
+    #[must_use]
+    pub fn devpts() -> Self {
+        Self(true)
     }
 }
 
@@ -38,9 +36,8 @@ impl Default for DevFsDriver {
 
 impl Driver for DevFsDriver {
     fn name(&self) -> &'static str {
-        "devfs"
+        if self.0 { "devpts" } else { "devfs" }
     }
-
     fn as_filesystem_driver(self: Arc<Self>) -> Option<Arc<dyn FilesystemDriver>> {
         Some(self)
     }
@@ -50,14 +47,18 @@ impl Driver for DevFsDriver {
 impl FilesystemDriver for DevFsDriver {
     async fn construct(
         &self,
-        _fs_id: u64,
-        device: Option<Box<dyn BlockDevice>>,
+        _id: u64,
+        dev: Option<Box<dyn BlockDevice>>,
     ) -> Result<Arc<dyn Filesystem>> {
-        if device.is_some() {
+        if dev.is_some() {
             warn!("devfs should have no backing store");
             return Err(KernelError::InvalidValue);
         }
-        Ok(devfs())
+        Ok(if self.0 {
+            fs_dev::DevPtsFs::<ArchImpl>::new()
+        } else {
+            devfs()
+        })
     }
 }
 
