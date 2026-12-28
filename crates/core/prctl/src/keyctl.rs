@@ -91,6 +91,8 @@ pub enum KeyctlCmd {
     Describe,
     /// `KEYCTL_CLEAR`.
     Clear,
+    /// `KEYCTL_LINK`.
+    Link,
     /// `KEYCTL_UNLINK`.
     Unlink,
     /// `KEYCTL_READ`.
@@ -158,6 +160,7 @@ pub const fn validate_keyctl_cmd(cmd: i32) -> Result<KeyctlCmd, KeyctlError> {
         KEYCTL_SETPERM => Ok(KeyctlCmd::SetPerm),
         KEYCTL_DESCRIBE => Ok(KeyctlCmd::Describe),
         KEYCTL_CLEAR => Ok(KeyctlCmd::Clear),
+        KEYCTL_LINK => Ok(KeyctlCmd::Link),
         KEYCTL_UNLINK => Ok(KeyctlCmd::Unlink),
         KEYCTL_READ => Ok(KeyctlCmd::Read),
         KEYCTL_GET_SECURITY => Ok(KeyctlCmd::GetSecurity),
@@ -293,12 +296,27 @@ struct KeyEntry {
     payload: Vec<u8>,
 }
 
+/// Hard cap on a `add_key(2)` type name length in bytes.
+pub const MAX_KEY_TYPE_BYTES: usize = 32;
+
+/// Validates an `add_key(2)` key type string (`1..=MAX_KEY_TYPE_BYTES`, no NUL).
+pub fn validate_key_type(key_type: &str) -> Result<(), KeyctlError> {
+    if key_type.is_empty()
+        || key_type.len() > MAX_KEY_TYPE_BYTES
+        || key_type.bytes().any(|b| b == 0)
+    {
+        return Err(KeyctlError::InvalidValue);
+    }
+    Ok(())
+}
+
 /// Bounded in-memory scoped keyring store enforcing [`check_key_access`] and
 /// hard entry/payload/description caps.
 pub struct KeyringStore {
     serials: KeySerialEpoch,
     entries: BTreeMap<i32, KeyEntry>,
     special: BTreeMap<(i32, u64), i32>,
+    links: BTreeMap<i32, Vec<i32>>,
 }
 
 impl KeyringStore {
@@ -309,6 +327,7 @@ impl KeyringStore {
             serials: KeySerialEpoch::new(1),
             entries: BTreeMap::new(),
             special: BTreeMap::new(),
+            links: BTreeMap::new(),
         }
     }
 
@@ -319,6 +338,7 @@ impl KeyringStore {
             serials: KeySerialEpoch::new(1),
             entries: BTreeMap::new(),
             special: BTreeMap::new(),
+            links: BTreeMap::new(),
         }
     }
 
@@ -405,6 +425,106 @@ impl KeyringStore {
             },
         );
         self.special.insert((spec, owner), serial);
+        Ok(serial)
+    }
+
+    fn link_key(&mut self, caller: KeyCaller, src_id: i32, dst_id: i32) -> Result<(), KeyctlError> {
+        let src = self.get_or_create(caller, src_id, true, "")?;
+        let dst = self.get_or_create(caller, dst_id, true, "")?;
+        if src == dst {
+            return Err(KeyctlError::InvalidValue);
+        }
+        let src_pos = self.possessed(caller, src);
+        let se = self.entries.get(&src).ok_or(KeyctlError::NoKey)?;
+        check_key_access(
+            se.perm,
+            src_pos,
+            se.uid == caller.uid,
+            se.gid == caller.gid,
+            caller.has_cap_sys_admin,
+            KEY_PERM_LINK,
+            se.revoked,
+        )?;
+        let dst_pos = self.possessed(caller, dst);
+        let de = self.entries.get(&dst).ok_or(KeyctlError::NoKey)?;
+        check_key_access(
+            de.perm,
+            dst_pos,
+            de.uid == caller.uid,
+            de.gid == caller.gid,
+            caller.has_cap_sys_admin,
+            KEY_PERM_WRITE,
+            de.revoked,
+        )?;
+        let list = self.links.entry(dst).or_default();
+        if !list.contains(&src) {
+            validate_keyring_insert(list.len())?;
+            list.push(src);
+        }
+        Ok(())
+    }
+
+    /// Creates or updates a key via `add_key(2)` and links it into `keyring_id`.
+    pub fn add_key(
+        &mut self,
+        caller: KeyCaller,
+        key_type: &str,
+        desc: &str,
+        payload: Vec<u8>,
+        keyring_id: i32,
+    ) -> Result<i32, KeyctlError> {
+        validate_key_type(key_type)?;
+        validate_key_desc_len(desc.len())?;
+        validate_key_payload_len(payload.len())?;
+        let dst = self.get_or_create(caller, keyring_id, true, "")?;
+        let dst_pos = self.possessed(caller, dst);
+        let de = self.entries.get(&dst).ok_or(KeyctlError::NoKey)?;
+        check_key_access(
+            de.perm,
+            dst_pos,
+            de.uid == caller.uid,
+            de.gid == caller.gid,
+            caller.has_cap_sys_admin,
+            KEY_PERM_WRITE,
+            de.revoked,
+        )?;
+        if let Some(&existing) = self.links.get(&dst).and_then(|l| {
+            l.iter().find(|&&id| {
+                self.entries
+                    .get(&id)
+                    .is_some_and(|e| e.desc == desc && !e.revoked)
+            })
+        }) {
+            let e_pos = self.possessed(caller, existing);
+            let e = self.entries.get_mut(&existing).ok_or(KeyctlError::NoKey)?;
+            check_key_access(
+                e.perm,
+                e_pos,
+                e.uid == caller.uid,
+                e.gid == caller.gid,
+                caller.has_cap_sys_admin,
+                KEY_PERM_WRITE,
+                e.revoked,
+            )?;
+            e.payload = payload;
+            return Ok(existing);
+        }
+        let dst_len = self.links.get(&dst).map_or(0, Vec::len);
+        validate_keyring_insert(dst_len)?;
+        validate_keyring_insert(self.entries.len())?;
+        let serial = self.serials.try_alloc_serial()?;
+        self.entries.insert(
+            serial,
+            KeyEntry {
+                uid: caller.uid,
+                gid: caller.gid,
+                perm: KEY_DEFAULT_KEYRING_PERM,
+                revoked: false,
+                desc: String::from(desc),
+                payload,
+            },
+        );
+        self.links.entry(dst).or_default().push(serial);
         Ok(serial)
     }
 
@@ -527,6 +647,11 @@ impl KeyringStore {
                     entry.revoked,
                 )?;
                 entry.payload.clear();
+                self.links.remove(&serial);
+                Ok((0, None))
+            }
+            KeyctlCmd::Link => {
+                self.link_key(caller, key_id, arg3 as i32)?;
                 Ok((0, None))
             }
             KeyctlCmd::Unlink | KeyctlCmd::Invalidate => {
@@ -544,6 +669,10 @@ impl KeyringStore {
                 )?;
                 self.entries.remove(&serial);
                 self.special.retain(|_, v| *v != serial);
+                self.links.remove(&serial);
+                for list in self.links.values_mut() {
+                    list.retain(|&id| id != serial);
+                }
                 Ok((0, None))
             }
             KeyctlCmd::Read => {
@@ -716,6 +845,130 @@ mod tests {
         let end = KeySerialEpoch::new(i32::MAX as u32);
         assert_eq!(end.try_alloc_serial(), Ok(i32::MAX));
         assert_eq!(end.try_alloc_serial(), Err(KeyctlError::SerialExhausted));
+    }
+
+    #[test]
+    fn keyctl_link_and_add_key() {
+        let mut store = KeyringStore::new();
+        let owner = KeyCaller {
+            tid: 1,
+            tgid: 1,
+            uid: 0,
+            gid: 0,
+            has_cap_sys_admin: true,
+        };
+        assert_eq!(validate_key_type(""), Err(KeyctlError::InvalidValue));
+        assert_eq!(validate_key_type("user"), Ok(()));
+        assert_eq!(validate_keyctl_cmd(KEYCTL_LINK), Ok(KeyctlCmd::Link));
+        store
+            .execute(
+                owner,
+                KeyctlCmd::Link,
+                KEY_SPEC_USER_KEYRING,
+                KEY_SPEC_SESSION_KEYRING as i64 as u64,
+                None,
+                None,
+            )
+            .unwrap();
+        let k1 = store
+            .add_key(
+                owner,
+                "user",
+                "invocation_id",
+                alloc::vec![1u8; 16],
+                KEY_SPEC_SESSION_KEYRING,
+            )
+            .unwrap();
+        let k2 = store
+            .add_key(
+                owner,
+                "user",
+                "invocation_id",
+                alloc::vec![2u8; 16],
+                KEY_SPEC_SESSION_KEYRING,
+            )
+            .unwrap();
+        assert_eq!(k1, k2);
+        assert_eq!(
+            store.execute(owner, KeyctlCmd::Read, k1, 0, None, None),
+            Ok((16, Some(alloc::vec![2u8; 16])))
+        );
+        assert_eq!(
+            store.execute(
+                owner,
+                KeyctlCmd::Link,
+                KEY_SPEC_SESSION_KEYRING,
+                KEY_SPEC_SESSION_KEYRING as i64 as u64,
+                None,
+                None,
+            ),
+            Err(KeyctlError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn add_key_checks_existing_key_write_perm_and_dst_capacity() {
+        let mut store = KeyringStore::new();
+        let owner = KeyCaller {
+            tid: 1,
+            tgid: 1,
+            uid: 1000,
+            gid: 1000,
+            has_cap_sys_admin: false,
+        };
+        let other = KeyCaller {
+            tid: 2,
+            tgid: 2,
+            uid: 2000,
+            gid: 2000,
+            has_cap_sys_admin: false,
+        };
+        let (kr, _) = store
+            .execute(
+                owner,
+                KeyctlCmd::GetKeyringId,
+                KEY_SPEC_USER_KEYRING,
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        let kr_id = kr as i32;
+        store.entries.get_mut(&kr_id).unwrap().perm |= u32::from(KEY_PERM_WRITE); // other write
+        let k = store
+            .add_key(owner, "user", "ro_key", alloc::vec![9u8; 4], kr_id)
+            .unwrap();
+        // Existing key is owned by `owner` with no `other` write permission.
+        assert_eq!(
+            store.add_key(other, "user", "ro_key", alloc::vec![7u8; 4], kr_id),
+            Err(KeyctlError::AccessDenied)
+        );
+        assert_eq!(
+            store.execute(owner, KeyctlCmd::Read, k, 0, None, None),
+            Ok((4, Some(alloc::vec![9u8; 4])))
+        );
+        // Full destination keyring rejects before inserting an unlinked entry.
+        let mut cap_store = KeyringStore::new();
+        let (ckr, _) = cap_store
+            .execute(
+                owner,
+                KeyctlCmd::GetKeyringId,
+                KEY_SPEC_USER_KEYRING,
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        let ckr_id = ckr as i32;
+        cap_store
+            .links
+            .insert(ckr_id, (0..MAX_KEYRING_ENTRIES as i32).collect());
+        let before = cap_store.entries.len();
+        assert_eq!(
+            cap_store.add_key(owner, "user", "overflow", alloc::vec![1u8], ckr_id),
+            Err(KeyctlError::QuotaExceeded)
+        );
+        assert_eq!(cap_store.entries.len(), before);
     }
 }
 
