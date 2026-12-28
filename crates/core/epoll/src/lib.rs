@@ -11,9 +11,62 @@ extern crate alloc;
 
 pub mod uring74;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+/// Maximum nesting depth when polling an epoll descriptor registered inside another epoll.
+pub const MAX_EPOLL_NEST_DEPTH: usize = 4;
+/// Maximum total inner epoll tables and leaf poll futures expanded per nested epoll wait.
+pub const MAX_EPOLL_NEST_NODES: usize = 64;
+
+/// Bounded deduplicating traversal budget preventing exponential nested-`epoll` expansion.
+#[derive(Debug)]
+pub struct EpollNestBudget {
+    visited: BTreeSet<usize>,
+    remaining: usize,
+}
+
+impl Default for EpollNestBudget {
+    fn default() -> Self {
+        Self::new(MAX_EPOLL_NEST_NODES)
+    }
+}
+
+/// Pure-safe admission predicate for nested `epoll` traversal.
+#[must_use]
+pub const fn can_enter_nest_table(depth: usize, remaining: usize, already_visited: bool) -> bool {
+    depth < MAX_EPOLL_NEST_DEPTH && remaining > 0 && !already_visited
+}
+
+impl EpollNestBudget {
+    /// Creates a budget allowing at most `max_nodes` expanded tables and leaf watches.
+    #[must_use]
+    pub fn new(max_nodes: usize) -> Self {
+        Self {
+            visited: BTreeSet::new(),
+            remaining: max_nodes,
+        }
+    }
+
+    /// Claims an inner `epoll` table identity at `depth` if within depth and node caps.
+    pub fn enter_table(&mut self, table_id: usize, depth: usize) -> bool {
+        if !can_enter_nest_table(depth, self.remaining, self.visited.contains(&table_id)) {
+            return false;
+        }
+        self.visited.insert(table_id);
+        self.remaining -= 1;
+        true
+    }
+
+    /// Claims one leaf poll-future slot if it has not been visited and budget remains.
+    pub fn take_leaf(&mut self, file_id: usize) -> bool {
+        if self.remaining == 0 || !self.visited.insert(file_id) {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
 /// Upper exclusive bound for the `O(1)` dense FD slab in [`EpollTable`].
 ///
 /// Keeps memory strictly bounded (at most 512 bytes for the occupancy bitmap);
@@ -29,6 +82,8 @@ pub const EPOLL_CTL_DEL: i32 = 2;
 pub const EPOLL_CTL_MOD: i32 = 3;
 /// Close-on-exec flag for `epoll_create1`.
 pub const EPOLL_CLOEXEC: u32 = 0x80000;
+/// Priority/out-of-band data ready bit (used by sockets and `/proc/self/mountinfo`).
+pub const EPOLLPRI: u32 = 0x0002;
 /// Error condition bit (always reported even if not requested).
 pub const EPOLLERR: u32 = 0x0008;
 /// Hangup bit (always reported even if not requested).
@@ -514,6 +569,23 @@ mod tests {
     }
 
     #[test]
+    fn nest_budget_deduplicates_and_caps() {
+        let mut b = EpollNestBudget::new(4);
+        assert!(b.enter_table(10, 0));
+        // Duplicate table identity is rejected.
+        assert!(!b.enter_table(10, 1));
+        // Depth >= MAX_EPOLL_NEST_DEPTH is rejected.
+        assert!(!b.enter_table(11, MAX_EPOLL_NEST_DEPTH));
+        assert!(b.enter_table(11, MAX_EPOLL_NEST_DEPTH - 1));
+        assert!(b.take_leaf(100));
+        assert!(!b.take_leaf(100));
+        assert!(b.take_leaf(101));
+        // Budget exhausted after 4 entries (2 tables + 2 leaves).
+        assert!(!b.enter_table(12, 1));
+        assert!(!b.take_leaf(102));
+    }
+
+    #[test]
     fn edge_triggered_and_oneshot_delivery_semantics() {
         let mut tbl = EpollTable::new();
         let ev_et = EpollEventDesc {
@@ -626,6 +698,41 @@ mod kani_proofs {
         }
         if !disarmed && (reg_events & EPOLLONESHOT) != 0 && deliver != 0 {
             assert!(next_disarmed);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_epoll_nest_budget_enforces_depth_and_cap() {
+        let depth: usize = kani::any();
+        let remaining: usize = kani::any();
+        let already_visited: bool = kani::any();
+        let ok = can_enter_nest_table(depth, remaining, already_visited);
+        assert_eq!(
+            ok,
+            depth < MAX_EPOLL_NEST_DEPTH && remaining > 0 && !already_visited
+        );
+        if depth >= MAX_EPOLL_NEST_DEPTH || remaining == 0 || already_visited {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_epoll_pri_delivery_matches_contract() {
+        let edge_triggered: bool = kani::any();
+        let reg = EPOLLPRI | EPOLLERR | if edge_triggered { EPOLLET } else { 0 };
+        let (deliver, latched, disarmed) = eval_watch_delivery(reg, EPOLLPRI, 0, false);
+        assert_eq!(deliver, EPOLLPRI);
+        assert!(!disarmed);
+        if edge_triggered {
+            assert_eq!(latched, EPOLLPRI);
+            let (d2, l2, _) = eval_watch_delivery(reg, EPOLLPRI, latched, false);
+            assert_eq!(d2, 0);
+            assert_eq!(l2, EPOLLPRI);
+            let (d3, l3, _) = eval_watch_delivery(reg, 0, l2, false);
+            assert_eq!(d3, 0);
+            assert_eq!(l3, 0);
+        } else {
+            assert_eq!(latched, 0);
         }
     }
 }
