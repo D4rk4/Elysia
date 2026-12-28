@@ -2,6 +2,45 @@
 
 /// Exact byte size of Linux 64-bit `struct msghdr`.
 pub const MSGHDR_SIZE: usize = 56;
+/// Exact byte size of Linux 64-bit `struct mmsghdr` (`msghdr` + `u32 msg_len` + 4B pad).
+pub const MMSGHDR_SIZE: usize = 64;
+/// Byte offset of `msg_len` inside Linux 64-bit `struct mmsghdr`.
+pub const MMSGHDR_LEN_OFFSET: usize = MSGHDR_SIZE;
+/// Linux `UIO_MAXIOV` cap enforced by `sendmmsg(2)` on `vlen`.
+pub const UIO_MAXIOV: u32 = 1024;
+
+/// Clamps `sendmmsg(2)` `vlen` to Linux's `UIO_MAXIOV` upper bound.
+#[must_use]
+pub const fn clamp_sendmmsg_vlen(vlen: u32) -> u32 {
+    if vlen > UIO_MAXIOV { UIO_MAXIOV } else { vlen }
+}
+
+/// Computes `(entry_addr, len_addr)` for `msgvec[index]` with null and overflow checks.
+#[must_use]
+pub const fn checked_mmsghdr_entry_addr(base: usize, index: usize) -> Option<(usize, usize)> {
+    if base == 0 {
+        return None;
+    }
+    let Some(off) = index.checked_mul(MMSGHDR_SIZE) else {
+        return None;
+    };
+    let Some(entry) = base.checked_add(off) else {
+        return None;
+    };
+    let Some(len_addr) = entry.checked_add(MMSGHDR_LEN_OFFSET) else {
+        return None;
+    };
+    if len_addr.checked_add(core::mem::size_of::<u32>()).is_none() {
+        return None;
+    }
+    Some((entry, len_addr))
+}
+
+/// Sums `iov_len` values with saturation so attacker lengths cannot wrap or panic.
+#[must_use]
+pub fn saturating_iov_total(lens: impl IntoIterator<Item = usize>) -> usize {
+    lens.into_iter().fold(0usize, usize::saturating_add)
+}
 
 /// Typed pure-safe view of Linux 64-bit `struct msghdr`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,5 +111,24 @@ mod tests {
         assert_eq!(&raw[12..16], &[0; 4]);
         assert_eq!(&raw[52..56], &[0; 4]);
         assert_eq!(decode_user_msghdr(&raw), msg);
+    }
+
+    #[test]
+    fn mmsghdr_layout_and_vlen_clamp() {
+        assert_eq!(MMSGHDR_SIZE, 64);
+        assert_eq!(MMSGHDR_LEN_OFFSET, MSGHDR_SIZE);
+        assert_eq!(clamp_sendmmsg_vlen(0), 0);
+        assert_eq!(clamp_sendmmsg_vlen(17), 17);
+        assert_eq!(clamp_sendmmsg_vlen(UIO_MAXIOV), UIO_MAXIOV);
+        assert_eq!(clamp_sendmmsg_vlen(u32::MAX), UIO_MAXIOV);
+        assert_eq!(checked_mmsghdr_entry_addr(0, 0), None);
+        assert_eq!(
+            checked_mmsghdr_entry_addr(0x1000, 2),
+            Some((0x1080, 0x1080 + MMSGHDR_LEN_OFFSET))
+        );
+        assert_eq!(checked_mmsghdr_entry_addr(usize::MAX - 32, 0), None);
+        assert_eq!(checked_mmsghdr_entry_addr(0x1000, usize::MAX), None);
+        assert_eq!(saturating_iov_total([usize::MAX, 16]), usize::MAX);
+        assert_eq!(saturating_iov_total([12, 30]), 42);
     }
 }

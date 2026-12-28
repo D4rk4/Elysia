@@ -66,9 +66,21 @@ async fn read_iovs(msg_iov: usize, msg_iovlen: usize) -> Result<Vec<IoVec>> {
 }
 
 pub async fn sys_sendmsg(ctx: &ProcessCtx, sockfd: Fd, msg_ptr: UA, flags: u32) -> Result<usize> {
+    sendmsg_inner(ctx, sockfd, msg_ptr, flags)
+        .await
+        .map(|(sent, _)| sent)
+}
+
+async fn sendmsg_inner(
+    ctx: &ProcessCtx,
+    sockfd: Fd,
+    msg_ptr: UA,
+    flags: u32,
+) -> Result<(usize, usize)> {
     let msg = read_msghdr(msg_ptr).await?;
     validate_sendmsg_lens(msg.msg_iovlen, msg.msg_controllen).map_err(map_cmsg_err)?;
     let iovs = read_iovs(msg.msg_iov, msg.msg_iovlen).await?;
+    let requested = net_msg::msghdr::saturating_iov_total(iovs.iter().map(|v| v.iov_len));
     let name_ptr = UA::from_value(msg.msg_name);
     let dest = if !name_ptr.is_null() && msg.msg_namelen > 0 {
         Some(parse_sockaddr(name_ptr, msg.msg_namelen).await?)
@@ -150,13 +162,15 @@ pub async fn sys_sendmsg(ctx: &ProcessCtx, sockfd: Fd, msg_ptr: UA, flags: u32) 
             sent_any = true;
             match res {
                 Ok(n) => {
-                    total += n;
+                    total = total.saturating_add(n);
                     if n < iov.iov_len {
                         break;
                     }
                 }
                 Err(e) => {
-                    send_res = Err(e);
+                    if total == 0 {
+                        send_res = Err(e);
+                    }
                     break;
                 }
             }
@@ -175,7 +189,37 @@ pub async fn sys_sendmsg(ctx: &ProcessCtx, sockfd: Fd, msg_ptr: UA, flags: u32) 
     // Always clear pending sender credentials, including on early I/O errors.
     sock.set_pending_sender_cred(None);
     send_res?;
-    Ok(total)
+    Ok((total, requested))
+}
+
+pub async fn sys_sendmmsg(
+    ctx: &ProcessCtx,
+    sockfd: Fd,
+    msgvec: UA,
+    vlen: u32,
+    flags: u32,
+) -> Result<usize> {
+    let count = net_msg::msghdr::clamp_sendmmsg_vlen(vlen) as usize;
+    let mut sent = 0usize;
+    for i in 0..count {
+        let (entry_addr, len_addr) = net_msg::msghdr::checked_mmsghdr_entry_addr(msgvec.value(), i)
+            .ok_or(KernelError::Fault)?;
+        match sendmsg_inner(ctx, sockfd, UA::from_value(entry_addr), flags).await {
+            Ok((n, req)) => {
+                let len_ptr = UA::from_value(len_addr);
+                copy_to_user_slice(&(n as u32).to_ne_bytes(), len_ptr).await?;
+                sent += 1;
+                // On a short write, stop immediately so message i+1 is never
+                // spliced into the middle of a partially written stream message.
+                if n < req {
+                    break;
+                }
+            }
+            Err(_) if sent > 0 => return Ok(sent),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(sent)
 }
 
 pub async fn sys_recvmsg(ctx: &ProcessCtx, sockfd: Fd, msg_ptr: UA, flags: u32) -> Result<usize> {
