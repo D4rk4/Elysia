@@ -66,6 +66,12 @@ mod _open_flags {
             const O_NOFOLLOW  = 0o400000;
             const O_CLOEXEC   = 0o2000000;
             const O_PATH      = 0o10000000;
+            /// Linux `O_TMPFILE` (`__O_TMPFILE | O_DIRECTORY`).
+            /// AArch64 uses `O_DIRECTORY = 0x4000` (`0o40000`).
+            #[cfg(target_arch = "aarch64")]
+            const O_TMPFILE   = 0o20040000;
+            #[cfg(not(target_arch = "aarch64"))]
+            const O_TMPFILE   = 0o20200000;
         }
     }
 }
@@ -375,7 +381,7 @@ pub trait Inode: Send + Sync + Any {
 
     /// Reads the path of a symlink.
     async fn readlink(&self) -> Result<PathBuf> {
-        Err(KernelError::NotSupported)
+        Err(FsError::InvalidInput.into())
     }
 
     /// Resolves a magic link directly to an inode, without interpreting its
@@ -416,7 +422,7 @@ pub trait SimpleFile {
     async fn read(&self) -> Result<Vec<u8>>;
     /// Reads the target of a symbolic link, if applicable.
     async fn readlink(&self) -> Result<PathBuf> {
-        Err(KernelError::NotSupported)
+        Err(FsError::InvalidInput.into())
     }
 
     /// Resolves a magic link; see [`Inode::follow_link`].
