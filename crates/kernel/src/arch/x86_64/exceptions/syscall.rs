@@ -562,8 +562,8 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
-        46 => sys_sendmsg(&ctx, arg1.into(), TUA::from_value(arg2 as _), arg3 as _).await,
-        47 => sys_recvmsg(&ctx, arg1.into(), TUA::from_value(arg2 as _), arg3 as _).await,
+        46 => sys_sendmsg(&ctx, arg1.into(), UA::from_value(arg2 as _), arg3 as _).await,
+        47 => sys_recvmsg(&ctx, arg1.into(), UA::from_value(arg2 as _), arg3 as _).await,
         48 => sys_shutdown(&ctx, arg1.into(), arg2 as _).await,
         49 => sys_bind(&ctx, arg1.into(), UA::from_value(arg2 as _), arg3 as _).await,
         50 => sys_listen(&ctx, arg1.into(), arg2 as _).await,
@@ -869,6 +869,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         125 => sys_capget(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         126 => sys_capset(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         131 => sys_sigaltstack(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
+        135 => crate::process::prctl::sys_personality(&ctx, arg1),
         137 => sys_statfs(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         138 => sys_fstatfs(&ctx, arg1.into(), TUA::from_value(arg2 as _)).await,
         142 => sys_sched_setparam(&ctx, arg1 as _, TUA::from_value(arg2 as _)).await,

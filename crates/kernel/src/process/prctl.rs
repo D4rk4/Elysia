@@ -14,6 +14,13 @@ use prctl::{
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use security::sud::{PR_SET_SYSCALL_USER_DISPATCH, SudConfig};
 
+fn map_secbits_err(e: personality::SecureBitsError) -> KernelError {
+    match e {
+        personality::SecureBitsError::NotPermitted => KernelError::NotPermitted,
+        personality::SecureBitsError::InvalidValue => KernelError::InvalidValue,
+    }
+}
+
 fn inv<T>(_: T) -> KernelError {
     KernelError::InvalidValue
 }
@@ -118,6 +125,14 @@ pub async fn sys_prctl(
         };
     }
     match op {
+        personality::PR_GET_KEEPCAPS => Ok(shared.creds.lock_save_irq().keepcaps() as usize),
+        personality::PR_SET_KEEPCAPS => {
+            let mut creds = shared.creds.lock_save_irq();
+            let next =
+                personality::apply_keepcaps(creds.securebits(), arg1).map_err(map_secbits_err)?;
+            creds.set_securebits(next);
+            Ok(0)
+        }
         PR_SET_PDEATHSIG => validate_pdeathsig(arg1).map(|_| 0).map_err(inv),
         PR_GET_PDEATHSIG => {
             copy_to_user_slice(&0i32.to_ne_bytes(), UA::from_value(arg1 as usize)).await?;
@@ -158,7 +173,15 @@ pub async fn sys_prctl(
                 .remove(cap_flag(arg1)?);
             Ok(0)
         }
-        PR_GET_SECUREBITS => Ok(0),
+        PR_GET_SECUREBITS => Ok(shared.creds.lock_save_irq().securebits() as usize),
+        personality::PR_SET_SECUREBITS => {
+            let mut creds = shared.creds.lock_save_irq();
+            let cap = creds.caps.is_capable(CapabilitiesFlags::CAP_SETPCAP);
+            let next = personality::apply_securebits(creds.securebits(), arg1, cap)
+                .map_err(map_secbits_err)?;
+            creds.set_securebits(next);
+            Ok(0)
+        }
         PR_GET_SECCOMP => Ok(shared.seccomp_mode.load(Ordering::Acquire) as usize),
         PR_SET_SECCOMP if arg1 == 1 => crate::process::seccomp::enable_strict_mode(ctx).map(|_| 0),
         PR_SET_SECCOMP if arg1 == 2 => {
@@ -218,6 +241,14 @@ pub async fn sys_prctl(
         }
         _ => Err(KernelError::InvalidValue),
     }
+}
+
+/// Linux `personality(2)` (`x86_64` nr=135, `aarch64` nr=92).
+pub fn sys_personality(ctx: &ProcessCtx, persona: u64) -> Result<usize> {
+    let mut p = ctx.shared().personality.lock_save_irq();
+    let (old, next) = personality::apply_personality(*p, persona).map_err(inv)?;
+    *p = next;
+    Ok(old as usize)
 }
 
 static KEYRINGS: crate::sync::SpinLock<KeyringStore> =
