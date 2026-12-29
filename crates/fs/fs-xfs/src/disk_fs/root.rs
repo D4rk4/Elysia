@@ -162,7 +162,7 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
     pub fn punch_hole(&mut self, ino: u64, off: u64, len: u64) -> Result<u64> {
         self.run(ino, |fs| fs.punch_hole(ino, off, len))
     }
-    /// Set a shortform extended attribute.
+    /// Set an extended attribute up to 64 KiB.
     pub fn setxattr(&mut self, ino: u64, name: &str, value: &[u8]) -> Result<()> {
         self.run(ino, |fs| fs.setxattr(ino, name, value, false, false))
     }
@@ -302,11 +302,12 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             return Err(XfsError::NotFound);
         }
         let di = self.read_inode(ino)?;
+        if di.anextents != 0 {
+            self.read_attrs(&di)?;
+        }
         if (di.nlink == 0 && !orphan)
             || !matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
-            || (di.forkoff != 0
-                && di.aformat != 1
-                && !(di.aformat == 2 && di.afork.iter().all(|&b| b == 0)))
+            || (di.forkoff != 0 && di.aformat != 1 && !(di.aformat == 2 && di.anextents <= 1))
             || (di.ftype() == FileType::Symlink && di.format != 1)
         {
             return Err(XfsError::UnsupportedVersion);

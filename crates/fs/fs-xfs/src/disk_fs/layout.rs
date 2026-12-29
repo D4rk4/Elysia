@@ -119,7 +119,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             self.free_blocks_fsbno(block, 1)?;
         }
         di.nextents = u32::try_from(exts.len()).map_err(|_| XfsError::Overflow)?;
-        di.nblocks = exts.iter().map(|e| u64::from(e.block_count)).sum::<u64>() + allocated;
+        di.nblocks = exts.iter().map(|e| u64::from(e.block_count)).sum::<u64>()
+            + allocated
+            + di.attr_blocks()?;
         Ok(())
     }
 }

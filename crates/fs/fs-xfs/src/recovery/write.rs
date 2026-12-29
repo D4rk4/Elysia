@@ -125,6 +125,7 @@ fn buffer_type(data: &[u8]) -> Result<u16> {
         _ if data[8..10] == [0x3d, 0xf1] => Ok(13),
         _ if data[8..10] == [0x3d, 0xff] => Ok(14),
         _ if data[8..10] == [0x3e, 0xbe] => Ok(15),
+        _ if data[8..10] == [0x3b, 0xee] => Ok(16),
         b"XFSB" => Ok(18),
         _ if data.starts_with(b"IN") => Ok(8),
         _ => Err(XfsError::UnsupportedVersion),

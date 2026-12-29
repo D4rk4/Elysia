@@ -597,3 +597,32 @@ fn rootfs_last_close_and_interrupted_unlink() {
     assert_eq!(fs.view().unwrap().statfs().fdblocks, before);
     fs.view().unwrap().fsck_invariants().unwrap();
 }
+
+#[test]
+fn rootfs_remote_attrs_reclaim() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let before = v.view().unwrap().statfs().fdblocks;
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(root, "large", 0o600)?;
+            e.setxattr(i, "user.medium", &[2; 1024])?;
+            e.setxattr(i, "user.large", &[3; 65536])?;
+            e.write(i, 0, b"test")?;
+            Ok(i)
+        })
+        .unwrap();
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(
+        v.view().unwrap().getxattr(ino, "user.medium").unwrap(),
+        [2; 1024]
+    );
+    assert_eq!(
+        v.view().unwrap().getxattr(ino, "user.large").unwrap(),
+        [3; 65536]
+    );
+    v.transaction(|e| e.removexattr(ino, "user.large")).unwrap();
+    v.transaction(|e| e.unlink(root, "large")).unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before);
+}

@@ -6,6 +6,7 @@
 //! v3 dinodes, and internal `XLOG` journal frames straight to the backing block device.
 
 mod ag_tree;
+mod attrs;
 mod layout;
 mod root;
 use crate::XfsError;
@@ -153,6 +154,7 @@ struct RawDinode {
     size: u64,
     nblocks: u64,
     nextents: u32,
+    anextents: u16,
     forkoff: u8, // in 8-byte units; 0 means no attr fork
     aformat: u8,
     atime_sec: i64,
@@ -215,6 +217,7 @@ impl RawDinode {
         buf[56..64].copy_from_slice(&self.size.to_be_bytes());
         buf[64..72].copy_from_slice(&self.nblocks.to_be_bytes());
         buf[76..80].copy_from_slice(&self.nextents.to_be_bytes());
+        buf[80..82].copy_from_slice(&self.anextents.to_be_bytes());
         buf[82] = self.forkoff;
         buf[83] = if self.aformat == 0 { 2 } else { self.aformat };
         buf[96..100].copy_from_slice(&NULLAGINO.to_be_bytes());
@@ -282,6 +285,7 @@ impl RawDinode {
             nlink: read_be_u32(buf, 16),
             size: read_be_u64(buf, 56),
             nblocks: read_be_u64(buf, 64),
+            anextents: read_be_u16(buf, 80),
             nextents: if read_be_u64(buf, 120) & (1 << 4) != 0 {
                 u32::try_from(read_be_u64(buf, 24)).map_err(|_| XfsError::Overflow)?
             } else {
@@ -559,6 +563,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             size: root_dfork.len() as u64,
             nblocks: 0,
             nextents: 0,
+            anextents: 0,
             forkoff: 0,
             aformat: 0,
             atime_sec: 0,
@@ -1104,6 +1109,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             size,
             nblocks: 0,
             nextents: 0,
+            anextents: 0,
             forkoff: 0,
             aformat: 2, // XFS_DINODE_FMT_EXTENTS (default empty attr fork)
             atime_sec: 0,
@@ -1676,7 +1682,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if di.forkoff == 0 || di.afork.is_empty() {
             return Err(XfsError::NotFound);
         }
-        let map = decode_attr_sf(&di.afork)?;
+        let map = self.read_attrs(&di)?;
         map.get(name).cloned().ok_or(XfsError::NotFound)
     }
 
@@ -1695,11 +1701,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.require_rw()?;
         let _ = split_xattr_name(name)?;
         let mut di = self.read_inode(ino)?;
-        let mut map = if di.forkoff == 0 || di.afork.is_empty() {
-            BTreeMap::new()
-        } else {
-            decode_attr_sf(&di.afork)?
-        };
+        let mut map = self.read_attrs(&di)?;
         let exists = map.contains_key(name);
         if create && exists {
             return Err(XfsError::AlreadyExists);
@@ -1708,11 +1710,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             return Err(XfsError::NotFound);
         }
         map.insert(name.to_string(), value.to_vec());
+        if self.ongoing() {
+            self.store_attrs(&mut di, &map)?;
+            self.write_inode(&di)?;
+            return self.log_txn(ino, b"setxattr");
+        }
         let inodesize = usize::from(self.sb.inodesize);
         let lit = inodesize - DINODE_V3_DFORK_OFF;
-        if self.ongoing() && di.format == 3 && di.forkoff == 0 {
-            return Err(XfsError::NoSpace);
-        }
         let used_d = used_dfork_len(&di);
         // Reserve minimum aligned space for data fork and store attr fork after it.
         let new_forkoff_bytes = if di.forkoff == 0 {
@@ -1745,14 +1749,16 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if di.forkoff == 0 || di.afork.is_empty() {
             return Err(XfsError::NotFound);
         }
-        let mut map = decode_attr_sf(&di.afork)?;
+        let mut map = self.read_attrs(&di)?;
         if map.remove(name).is_none() {
             return Err(XfsError::NotFound);
         }
+        if self.ongoing() {
+            self.store_attrs(&mut di, &map)?;
+            self.write_inode(&di)?;
+            return self.log_txn(ino, b"removexattr");
+        }
         if map.is_empty() {
-            if self.ongoing() && di.format == 3 {
-                return Err(XfsError::UnsupportedVersion);
-            }
             di.forkoff = 0;
             di.aformat = 2; // XFS_DINODE_FMT_EXTENTS (default empty attr fork)
             di.afork.clear();
@@ -1776,7 +1782,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if di.forkoff == 0 || di.afork.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(decode_attr_sf(&di.afork)?.into_keys().collect())
+        Ok(self.read_attrs(&di)?.into_keys().collect())
     }
 
     /// Flushes all dirty AG headers, B+trees, superblocks (primary + backups), and
@@ -2102,6 +2108,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if self.ongoing() {
             let mut dead = self.read_inode(ino)?;
             self.drop_maps(&dead)?;
+            if let Some(ext) = dead.attr_mapping()? {
+                self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
+            }
+            dead.anextents = 0;
             dead.mode = 0;
             dead.nlink = 0;
             dead.format = 2;

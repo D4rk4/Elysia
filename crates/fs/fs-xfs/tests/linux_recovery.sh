@@ -13,7 +13,7 @@ skip() {
 [[ $(uname -s) == Linux ]] || skip "requires Linux"
 (( EUID == 0 )) || skip "requires root with loop mount permissions"
 (( $# == 0 )) || { echo "No arguments accepted" >&2; exit 2; }
-for tool in cargo mkfs.xfs xfs_repair python3 mount mountpoint umount truncate mktemp cp cmp; do
+for tool in cargo mkfs.xfs xfs_repair python3 mount mountpoint umount losetup truncate mktemp cp cmp; do
     command -v "$tool" >/dev/null || skip "missing $tool"
 done
 
@@ -24,10 +24,17 @@ mnt=$work/mnt
 source_img=$work/live.img
 snapshot=$work/dirty.img
 oracle=$work/linux.img
+loop_device=
+unmount_image() {
+    umount "$mnt"
+    losetup -d "$loop_device"
+    loop_device=
+}
 cleanup() {
     if mountpoint -q "$mnt"; then
         umount "$mnt" || { echo "Unmount failed, retained $work" >&2; exit 1; }
     fi
+    if [[ -n $loop_device ]]; then losetup -d "$loop_device"; fi
     rm -f -- "$source_img" "$snapshot" "$oracle" "$work/result"
     rmdir "$mnt" "$work"
 }
@@ -40,7 +47,9 @@ check_image() {
 }
 mount_image() {
     echo "Mounting ${1##*/} $2"
-    if ! mount -t xfs -o "loop,nodev,nosuid,noexec,noatime,$2" "$1" "$mnt"; then
+    # Do not let mount reuse a still-detaching read-only loop for replay.
+    loop_device=$(losetup --find --show "$1") || return 1
+    if ! mount -t xfs -o "nodev,nosuid,noexec,noatime,$2" "$loop_device" "$mnt"; then
         dmesg | grep 'XFS (loop' | tail -25 >&2 || true
         return 1
     fi
@@ -67,7 +76,7 @@ fi
 mkfs.xfs -q "${geometry[@]}" -m "$meta" -i "$inode" "$source_img"
 mount_image "$source_img" rw || skip "cannot loop mount XFS"
 printf 'elysia-xfs-recovery\n' > "$mnt/before"
-umount "$mnt"
+unmount_image
 check_image "$source_img" clean
 cp --sparse=always "$source_img" "$snapshot"
 
@@ -106,7 +115,7 @@ with open(live, "rb") as src, open(image, "r+b") as dst:
     dst.seek(start)
     dst.write(log)
 PY
-umount "$mnt"
+unmount_image
 
 # A stale name without replay and a new name with replay are both required.
 # Keep the clone byte-identical until the read-only reader has finished.
@@ -114,13 +123,13 @@ cp --sparse=always "$snapshot" "$oracle"
 mount_image "$oracle" ro,norecovery
 [[ -f $mnt/before && ! -e $mnt/after ]]
 cmp "$mnt/before" "$work/result"
-umount "$mnt"
+unmount_image
 check_image "$snapshot" dirty
 cmp "$snapshot" "$oracle"
 mount_image "$oracle" rw
 [[ -f $mnt/after && ! -e $mnt/before ]]
 cmp "$mnt/after" "$work/result"
-umount "$mnt"
+unmount_image
 echo "PASS linux_recovery: Elysia and Linux recovered the same rename and file contents"
 
 
@@ -133,10 +142,10 @@ mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
 cargo run --offline --quiet --example populate_image -- "$oracle"
 mount_image "$oracle" ro,norecovery
 [[ ! -e $mnt/after ]]
-umount "$mnt"
+unmount_image
 mount_image "$oracle" rw
 cmp "$mnt/after" "$work/result"
-umount "$mnt"
+unmount_image
 xfs_repair -n "$oracle"
 echo "PASS linux_recovery: Linux replayed the Elysia buffer transaction"
 
@@ -153,6 +162,7 @@ mount_image "$oracle" rw
 python3 - "$mnt/home/file-7-9" <<'PY'
 import os,sys
 assert os.getxattr(sys.argv[1],"user.origin")==b"AgeNTOS"
+assert os.getxattr(sys.argv[1],"user.large")==bytes([42])*65536
 PY
 python3 - "$mnt/sparse" <<'PY2'
 import sys
@@ -162,12 +172,12 @@ with open(sys.argv[1],"rb") as file:
 PY2
 printf 'linux data' > "$mnt/linux"
 
-umount "$mnt"
+unmount_image
 
 cargo run --offline --release --quiet --example rootfs -- "$oracle" check-linux
 mount_image "$oracle" ro
 [[ $(cat "$mnt/linux") == "linux edit" ]]
-umount "$mnt"
+unmount_image
 xfs_repair -n "$oracle"
 echo "PASS rootfs: Linux and Rust alternated writes, verified names, counts, data and xattrs"
 
@@ -177,6 +187,6 @@ cargo run --offline --release --quiet --example rootfs -- "$snapshot" recover
 mount_image "$snapshot" ro,norecovery
 [[ -f $mnt/after && ! -e $mnt/before ]]
 cmp "$mnt/after" "$work/result"
-umount "$mnt"
+unmount_image
 xfs_repair -n "$snapshot"
 echo "PASS rootfs: Linux read the in-place checkpoint with norecovery"

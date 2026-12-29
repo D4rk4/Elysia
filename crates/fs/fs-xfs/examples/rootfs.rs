@@ -49,6 +49,7 @@ fn main() {
         v.transaction(|e| {
             e.write(ino, 0, b"rootfs")?;
             e.setxattr(ino, "user.origin", b"AgeNTOS")?;
+            e.setxattr(ino, "user.large", &[42; 65536])?;
             e.rename(d, "file-0-0", d, "file-7-9", false)?;
             e.unlink(d, "file-1-0")
         })
