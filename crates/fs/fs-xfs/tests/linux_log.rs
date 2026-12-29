@@ -33,7 +33,7 @@ fn record(img: &mut [u8], blk: usize, tail: usize, count: u32, mut body: Vec<u8>
     h[300..304].copy_from_slice(&1u32.to_be_bytes());
     h[304..320].copy_from_slice(&img[32..48]);
     h[320..324].copy_from_slice(&32768u32.to_be_bytes());
-    for (i, s) in body.chunks_exact_mut(512).enumerate() {
+    for (i, s) in body.as_chunks_mut::<512>().0.iter_mut().enumerate() {
         h[44 + 4 * i..48 + 4 * i].copy_from_slice(&s[..4]);
         s[..4].copy_from_slice(&1u32.to_be_bytes());
     }

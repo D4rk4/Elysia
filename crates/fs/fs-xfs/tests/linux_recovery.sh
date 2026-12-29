@@ -303,3 +303,23 @@ mount_image "$oracle" rw
 unmount_image
 xfs_repair -n "$oracle"
 echo "PASS rootfs: Linux replayed a post-wrap committed transaction"
+
+# A system configuration update with the previous version still open.
+# Simulate a failure after durable commit and before the first home write.
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
+cargo run --offline --release --quiet --example wrap -- "$oracle" upgrade
+mount_image "$oracle" ro,norecovery
+[[ $(cat "$mnt/config") == previous && $(cat "$mnt/staging/new") == next ]]
+unmount_image
+mount_image "$oracle" rw
+[[ $(cat "$mnt/config") == next && ! -e $mnt/staging/new ]]
+python3 - "$mnt/config" <<'PY'
+import os,sys
+assert os.getxattr(sys.argv[1],"user.version")==b"2"
+assert os.stat(sys.argv[1]).st_nlink==1
+PY
+unmount_image
+xfs_repair -n "$oracle"
+echo "PASS rootfs: Linux recovered an atomic cross-directory upgrade with an open victim"

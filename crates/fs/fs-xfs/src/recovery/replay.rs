@@ -221,7 +221,7 @@ pub(super) fn deferred(records: &[Record]) -> Result<Deferred> {
         if !(1..=128).contains(&n) || format.len() != 16 + n * 16 || work.ranges.len() + n > 4096 {
             return Err(refuse());
         }
-        for e in format[16..].chunks_exact(16) {
+        for e in format[16..].as_chunks::<16>().0 {
             work.ranges.push((
                 le64(e, 0).ok_or_else(refuse)?,
                 u64::from(le32(e, 8).ok_or_else(refuse)?),

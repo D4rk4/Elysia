@@ -4,9 +4,9 @@ version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tyler274/Elysia"
-description = "Pure-safe no_std-compatible RW XFS v5 filesystem with CRC32C, AG allocators, B+tree extents, journal framing, and xfstests-compatible oracle"
+description = "XFS v5 reader with Linux XLOG recovery and an experimental no_std-compatible transactional writer"
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [lib]
 name = "fs_xfs"

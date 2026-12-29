@@ -101,7 +101,7 @@ impl Body {
         h[300..304].copy_from_slice(&1u32.to_be_bytes());
         h[304..320].copy_from_slice(&uuid);
         h[320..324].copy_from_slice(&32768u32.to_be_bytes());
-        for (i, bb) in self.bytes.chunks_exact_mut(BB).enumerate() {
+        for (i, bb) in self.bytes.as_chunks_mut::<BB>().0.iter_mut().enumerate() {
             h[44 + 4 * i..48 + 4 * i].copy_from_slice(&bb[..4]);
             let cycle = if i as u32 + 1 >= pos.capacity - pos.block {
                 pos.next_cycle()?

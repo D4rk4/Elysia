@@ -225,7 +225,7 @@ impl Log {
             }
         }
         let mut body = vec![0u8; usize::try_from(len_bbs).unwrap_or(0) * BBSIZE];
-        for (i, chunk) in body.chunks_exact_mut(BBSIZE).enumerate() {
+        for (i, chunk) in body.as_chunks_mut::<BBSIZE>().0.iter_mut().enumerate() {
             chunk.copy_from_slice(&self.read_bb(reader, self.wrap(blk + hblks + i as u64))?);
         }
         let len = len as usize;
@@ -236,7 +236,7 @@ impl Log {
                 .map_err(|_| Error::InvalidLogRecord)?,
         );
         let computed = digest.finalize();
-        for (i, chunk) in body.chunks_exact_mut(BBSIZE).enumerate() {
+        for (i, chunk) in body.as_chunks_mut::<BBSIZE>().0.iter_mut().enumerate() {
             let word = cycle_words.get(i).copied().ok_or(Error::InvalidLogRecord)?;
             chunk[..4].copy_from_slice(&word.to_be_bytes());
         }

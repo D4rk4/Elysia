@@ -55,6 +55,32 @@ fn main() {
     })
     .unwrap();
     let root = v.view().unwrap().superblock().rootino;
+    if env::args().nth(2).as_deref() == Some("upgrade") {
+        let (etc, staging, old) = v
+            .transaction(|edit| {
+                let etc = edit.mkdir(root, "etc", 0o755)?;
+                let staging = edit.mkdir(root, "staging", 0o700)?;
+                let old = edit.create(etc, "boot.conf", 0o644)?;
+                edit.write(old, 0, b"previous")?;
+                edit.symlink(root, "config", "etc/boot.conf")?;
+                Ok((etc, staging, old))
+            })
+            .unwrap();
+        v.pin(old).unwrap();
+        let pending = v
+            .transaction(|edit| {
+                let file = edit.create(staging, "new", 0o644)?;
+                edit.write(file, 0, b"next")?;
+                edit.setxattr(file, "user.version", b"2")?;
+                Ok(file)
+            })
+            .unwrap();
+        v.fsync(pending).unwrap();
+        v.view().unwrap().device().stop.set(Some(3));
+        let result = v.transaction(|e| e.rename(staging, "new", etc, "boot.conf", false));
+        assert!(result.is_err() && v.is_shutdown());
+        return;
+    }
     let i = v.transaction(|e| e.create(root, "state", 0o600)).unwrap();
     for n in 0..2500u32 {
         v.transaction(|e| e.write(i, 0, &n.to_le_bytes())).unwrap();

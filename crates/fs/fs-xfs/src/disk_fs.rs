@@ -1,9 +1,6 @@
-//! XFS v5 views over [`XfsBlockDevice`]. Native recovery is read-only.
-//!
-//! Persists every superblock (primary + backups), AG header (`AGF`/`AGI`/`AGFL`),
-//! CRC32C-verified B+tree (`bnobt`, `cntbt`, `inobt`, `finobt`, `bmbt`), `dir2`/`dir3`
-//! directory (`SF`, `XDB3`, `XDD3`), shortform extended attributes (`attr` fork),
-//! v3 dinodes, and internal `XLOG` journal frames straight to the backing block device.
+//! XFS v5 over [`XfsBlockDevice`]. Native [`DiskXfs::mount`] replays into a
+//! read-only overlay. [`RootVolume::mount`] may checkpoint and write to the
+//! device. Use the latter only on exclusive, disposable test images.
 
 mod ag_tree;
 mod attrs;
@@ -314,7 +311,7 @@ impl RawDinode {
     }
 }
 
-/// Full on-disk multi-AG read/write XFS v5 filesystem backed by `D: XfsBlockDevice`.
+/// On-disk XFS view. Native writes are available through [`RootVolume`].
 pub struct DiskXfs<D: XfsBlockDevice> {
     dev: View<D>,
     sb: Superblock,
@@ -602,8 +599,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     /// and B+tree CRC32C. Native Linux journals are replayed in memory and
     /// always mounted read-only. Only clean Elysia images allow private frames.
     ///
-    /// Images with `rmapbt` or `reflink` enabled are mounted cleanly in read-only mode
-    /// so unsupported reverse-map / refcount trees can never be corrupted.
+    /// Use [`RootVolume::mount`] to explicitly opt in to native writes.
     ///
     /// # Errors
     /// Returns [`XfsError`] if headers/CRCs/geometry are invalid or unsupported incompat flags exist.
@@ -976,7 +972,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         })
     }
 
-    /// Updates mode/uid/gid/timestamps on `ino` and persists to disk.
+    /// Updates mode, uid and gid on `ino`. See [`Edit::set_times`] for timestamps.
     ///
     /// # Errors
     /// Returns [`XfsError`] if read-only, invalid inode, or write fails.
@@ -1857,8 +1853,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         Ok(ckpt)
     }
 
-    /// Full on-disk invariant check (all superblocks, AG headers, B+trees, block conservation,
-    /// and global non-overlapping extent verification).
+    /// Check geometry, allocation counters and extent ownership on supported
+    /// profiles. This check does not validate all directory links or repair damage.
     ///
     /// # Errors
     /// Returns [`XfsError`] if any invariant is violated.

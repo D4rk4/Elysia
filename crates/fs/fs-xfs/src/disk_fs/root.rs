@@ -546,7 +546,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             let width = u64::from(fs.sb.agblocks);
             if blocks <= old
                 || blocks > fs.dev.size_bytes() / 4096
-                || blocks % width != 0
+                || !blocks.is_multiple_of(width)
                 || blocks / width > u64::from(u32::MAX - 1)
             {
                 return Err(XfsError::InvalidGeometry);

@@ -1,4 +1,8 @@
-//! XFS v5 with read-only Linux log replay and experimental image creation.
+//! XFS v5 with Linux XLOG recovery and an experimental synchronous writer.
+//!
+//! Use [`disk_fs::DiskXfs`] for a read-only Linux image and
+//! [`disk_fs::RootVolume`] for exclusive transactions on disposable images.
+//! See the crate README for supported features, geometry and recovery limits.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
