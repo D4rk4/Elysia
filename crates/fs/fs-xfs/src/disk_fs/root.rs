@@ -204,11 +204,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         for ag in &self.ags {
             let base = u64::from(ag.seqno) * u64::from(sb.agblocks) * 4096;
-            if ag.bnolevel != 1
-                || ag.cntlevel != 1
-                || ag.inobt_level != 1
-                || (self.has_finobt && ag.finobt_level != 1)
-                || ag.flcount as usize != ag.fl_blocks.len()
+            if ag.flcount as usize != ag.fl_blocks.len()
                 || ag.inobt_recs.iter().any(|r| {
                     r.holemask != 0
                         || r.startino % 32 != 0

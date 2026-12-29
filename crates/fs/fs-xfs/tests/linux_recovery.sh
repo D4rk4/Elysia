@@ -135,7 +135,7 @@ echo "PASS linux_recovery: Linux replayed the Elysia buffer transaction"
 
 # Reusable writable mount, directory growth and inode chunk allocation.
 mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
-cargo run --offline --quiet --example rootfs -- "$oracle"
+cargo run --offline --release --quiet --example rootfs -- "$oracle"
 xfs_repair -n "$oracle"
 mount_image "$oracle" rw
 [[ $(find "$mnt/home" -type f | wc -l) == 518 ]]
@@ -151,12 +151,22 @@ with open(sys.argv[1],"rb") as file:
         assert file.read(8192)==bytes([i%256])+bytes(8191 if i<509 else 0)
 PY2
 printf 'linux data' > "$mnt/linux"
-linux_ino=$(stat -c '%i' "$mnt/linux")
+
 umount "$mnt"
-xfs_db -r -c "inode $linux_ino" -c 'p core' "$oracle"
-cargo run --offline --quiet --example rootfs -- "$oracle" check-linux
+
+cargo run --offline --release --quiet --example rootfs -- "$oracle" check-linux
 mount_image "$oracle" ro
 [[ $(cat "$mnt/linux") == "linux edit" ]]
 umount "$mnt"
 xfs_repair -n "$oracle"
 echo "PASS rootfs: Linux and Rust alternated writes, verified names, counts, data and xattrs"
+
+
+# Checkpoint a Linux-created dirty rename without Linux performing recovery.
+cargo run --offline --release --quiet --example rootfs -- "$snapshot" recover
+mount_image "$snapshot" ro,norecovery
+[[ -f $mnt/after && ! -e $mnt/before ]]
+cmp "$mnt/after" "$work/result"
+umount "$mnt"
+xfs_repair -n "$snapshot"
+echo "PASS rootfs: Linux read the in-place checkpoint with norecovery"

@@ -8,6 +8,11 @@ fn main() {
     assert!(path.symlink_metadata().unwrap().is_file());
     let mut v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).expect("open root");
     let r = v.view().unwrap().superblock().rootino;
+    if env::args().nth(2).as_deref() == Some("recover") {
+        assert!(v.view().unwrap().lookup(r, "after").is_ok());
+        v.unmount().unwrap();
+        return;
+    }
     if env::args().nth(2).as_deref() == Some("check-linux") {
         let ino = v.view().unwrap().lookup(r, "linux").unwrap();
         assert_eq!(v.view().unwrap().read(ino, 0, 64).unwrap(), b"linux data");
@@ -18,6 +23,17 @@ fn main() {
         })
         .unwrap();
     } else {
+        let holes = v
+            .transaction(|e| {
+                let i = e.create(r, "holes", 0o644)?;
+                e.fallocate(i, 0, 1100 * 4096, false)?;
+                for n in 0..540 {
+                    e.punch_hole(i, n * 8192, 4096)?;
+                }
+                Ok(i)
+            })
+            .unwrap();
+        assert_eq!(v.view().unwrap().getattr(holes).unwrap().size, 1100 * 4096);
         let d = v.transaction(|e| e.mkdir(r, "home", 0o755)).unwrap();
         for n in 0..52 {
             v.transaction(|e| {

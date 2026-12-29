@@ -447,3 +447,48 @@ fn rootfs_bmbt_promotion_shrink_and_reclaim() {
     v.transaction(|e| e.truncate(ino, 0)).unwrap();
     assert_eq!(v.view().unwrap().statfs().fdblocks, before);
 }
+
+#[test]
+fn rootfs_alloc_tree_split_reclaim_and_full_device() {
+    let mut image = DiskXfs::format(
+        MemBlockDevice::new(4096 * 2 * 2048),
+        4096,
+        512,
+        2,
+        2048,
+        128,
+    )
+    .unwrap()
+    .into_device()
+    .into_inner();
+    let mut head = trace();
+    let base = (2048 + 4) * 4096;
+    image[base..base + 1024].copy_from_slice(&head.dev.as_slice()[LOG..LOG + 1024]);
+    head.dev = MemBlockDevice::from_vec(image);
+    let mut v = RootVolume::mount(&mut head).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let before = v.view().unwrap().statfs().fdblocks;
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(root, "many", 0o600)?;
+            e.fallocate(i, 0, 1100 * 4096, false)?;
+            for n in 0..540 {
+                e.punch_hole(i, n * 8192, 4096)?;
+            }
+            Ok(i)
+        })
+        .unwrap();
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    let st = v.view().unwrap().statfs();
+    assert_eq!(
+        v.transaction(|e| e.fallocate(ino, 0, 8192 * 4096, false)),
+        Err(XfsError::NoSpace)
+    );
+    assert_eq!(st, v.view().unwrap().statfs());
+    v.transaction(|e| e.unlink(root, "many")).unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before);
+    DiskXfs::mount(v.unmount().unwrap())
+        .unwrap()
+        .fsck_invariants()
+        .unwrap();
+}

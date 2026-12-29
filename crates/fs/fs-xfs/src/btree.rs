@@ -133,7 +133,7 @@ pub struct ShortBtreeHeader {
 
 impl ShortBtreeHeader {
     /// Encodes a short-form v5 B+tree header into `buf[0..56]`.
-    fn write_into(&self, buf: &mut [u8]) {
+    pub(crate) fn write_into(&self, buf: &mut [u8]) {
         buf[0..4].copy_from_slice(&self.magic.to_be_bytes());
         buf[4..6].copy_from_slice(&self.level.to_be_bytes());
         buf[6..8].copy_from_slice(&self.numrecs.to_be_bytes());

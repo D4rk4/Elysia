@@ -5,6 +5,7 @@
 //! directory (`SF`, `XDB3`, `XDD3`), shortform extended attributes (`attr` fork),
 //! v3 dinodes, and internal `XLOG` journal frames straight to the backing block device.
 
+mod ag_tree;
 mod layout;
 mod root;
 use crate::XfsError;
@@ -1834,7 +1835,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             }
             total_free = total_free
                 .checked_add(free_sum)
-                .and_then(|t| t.checked_add(u64::from(ag.flcount)))
+                .and_then(|t| t.checked_add(u64::from(ag.flcount) + u64::from(ag.btreeblks)))
                 .ok_or(XfsError::Overflow)?;
             total_icount = total_icount
                 .checked_add(u64::from(ag.icount))
@@ -1980,7 +1981,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     .checked_sub(count)
                     .ok_or(XfsError::NoSpace)?;
                 let fsbno = (u64::from(idx as u32) << self.agblklog) | agblk;
-                self.persist_ag(idx)?;
+                if !self.ongoing() {
+                    self.persist_ag(idx)?;
+                }
                 return Ok((fsbno, idx));
             }
         }
@@ -2006,7 +2009,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             .fdblocks
             .checked_add(count)
             .ok_or(XfsError::Overflow)?;
-        self.persist_ag(agno)
+        if self.ongoing() {
+            Ok(())
+        } else {
+            self.persist_ag(agno)
+        }
     }
 
     fn alloc_inode(&mut self, preferred_ag: usize) -> Result<u64, XfsError> {
@@ -2019,7 +2026,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     self.sb.ifree = self.sb.ifree.saturating_sub(1);
                     let ino = (u64::from(idx as u32) << (self.agblklog + self.inopblog))
                         | u64::from(agino);
-                    self.persist_ag(idx)?;
+                    if !self.ongoing() {
+                        self.persist_ag(idx)?;
+                    }
                     return Ok(ino);
                 }
             }
@@ -2065,7 +2074,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             .sb
             .ifree
             .saturating_add(u64::from(INODE_CHUNK_SIZE - 1));
-        self.persist_ag(idx)?;
+        if !self.ongoing() {
+            self.persist_ag(idx)?;
+        }
         Ok((u64::from(idx as u32) << (self.agblklog + self.inopblog)) | u64::from(agino))
     }
 
@@ -2101,7 +2112,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         self.ags[agno].ifree = self.ags[agno].ifree.saturating_add(1);
         self.sb.ifree = self.sb.ifree.saturating_add(1);
-        self.persist_ag(agno)
+        if self.ongoing() {
+            Ok(())
+        } else {
+            self.persist_ag(agno)
+        }
     }
 
     fn load_data_extents(&self, di: &RawDinode) -> Result<Vec<Extent>, XfsError> {
@@ -2266,6 +2281,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     fn persist_ag(&mut self, agno: usize) -> Result<(), XfsError> {
+        if self.ongoing() {
+            self.repack_ag(agno)?;
+        }
         let bs = u64::from(self.sb.blocksize);
         let ag = &self.ags[agno];
         let ag_base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * bs;
@@ -2276,65 +2294,66 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let freeblks: u32 = bno_recs.iter().map(|r| r.blockcount).sum();
         let longest: u32 = cnt_recs.last().map_or(0, |r| r.blockcount);
 
-        let bno_blk = encode_alloc_btree_leaf(
-            bs as usize,
-            XFS_ABTB_CRC_MAGIC,
-            (ag_base + u64::from(ag.bnoroot) * bs) / 512,
-            0,
-            self.meta_uuid,
-            ag.seqno,
-            &bno_recs,
-        )?;
-        let cnt_blk = encode_alloc_btree_leaf(
-            bs as usize,
-            XFS_ABTC_CRC_MAGIC,
-            (ag_base + u64::from(ag.cntroot) * bs) / 512,
-            0,
-            self.meta_uuid,
-            ag.seqno,
-            &cnt_recs,
-        )?;
-        // Classic inobt stores a 32-bit free count. Sparse records use
-        // the high three bytes for the hole mask and allocated count.
-        let mut inodes = ag.inobt_recs.clone();
-        if self.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_SPINODES == 0 {
-            for rec in &mut inodes {
-                rec.count = 0;
-                rec.holemask = 0;
-            }
-        }
-        let ino_blk = encode_inobt_leaf(
-            bs as usize,
-            XFS_IBT_CRC_MAGIC,
-            (ag_base + u64::from(ag.inobt_root) * bs) / 512,
-            0,
-            self.meta_uuid,
-            ag.seqno,
-            &inodes,
-        )?;
-
-        self.dev
-            .write_bytes(ag_base + u64::from(ag.bnoroot) * bs, &bno_blk)?;
-        self.dev
-            .write_bytes(ag_base + u64::from(ag.cntroot) * bs, &cnt_blk)?;
-        self.dev
-            .write_bytes(ag_base + u64::from(ag.inobt_root) * bs, &ino_blk)?;
-        if self.has_finobt && ag.finobt_root != 0 {
-            let free_only: Vec<InobtRec> =
-                inodes.iter().copied().filter(|r| r.freecount > 0).collect();
-            let fino_blk = encode_inobt_leaf(
+        if !self.ongoing() {
+            let bno_blk = encode_alloc_btree_leaf(
                 bs as usize,
-                XFS_FIBT_CRC_MAGIC,
-                (ag_base + u64::from(ag.finobt_root) * bs) / 512,
+                XFS_ABTB_CRC_MAGIC,
+                (ag_base + u64::from(ag.bnoroot) * bs) / 512,
                 0,
                 self.meta_uuid,
                 ag.seqno,
-                &free_only,
+                &bno_recs,
             )?;
-            self.dev
-                .write_bytes(ag_base + u64::from(ag.finobt_root) * bs, &fino_blk)?;
-        }
+            let cnt_blk = encode_alloc_btree_leaf(
+                bs as usize,
+                XFS_ABTC_CRC_MAGIC,
+                (ag_base + u64::from(ag.cntroot) * bs) / 512,
+                0,
+                self.meta_uuid,
+                ag.seqno,
+                &cnt_recs,
+            )?;
+            // Classic inobt stores a 32-bit free count. Sparse records use
+            // the high three bytes for the hole mask and allocated count.
+            let mut inodes = ag.inobt_recs.clone();
+            if self.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_SPINODES == 0 {
+                for rec in &mut inodes {
+                    rec.count = 0;
+                    rec.holemask = 0;
+                }
+            }
+            let ino_blk = encode_inobt_leaf(
+                bs as usize,
+                XFS_IBT_CRC_MAGIC,
+                (ag_base + u64::from(ag.inobt_root) * bs) / 512,
+                0,
+                self.meta_uuid,
+                ag.seqno,
+                &inodes,
+            )?;
 
+            self.dev
+                .write_bytes(ag_base + u64::from(ag.bnoroot) * bs, &bno_blk)?;
+            self.dev
+                .write_bytes(ag_base + u64::from(ag.cntroot) * bs, &cnt_blk)?;
+            self.dev
+                .write_bytes(ag_base + u64::from(ag.inobt_root) * bs, &ino_blk)?;
+            if self.has_finobt && ag.finobt_root != 0 {
+                let free_only: Vec<InobtRec> =
+                    inodes.iter().copied().filter(|r| r.freecount > 0).collect();
+                let fino_blk = encode_inobt_leaf(
+                    bs as usize,
+                    XFS_FIBT_CRC_MAGIC,
+                    (ag_base + u64::from(ag.finobt_root) * bs) / 512,
+                    0,
+                    self.meta_uuid,
+                    ag.seqno,
+                    &free_only,
+                )?;
+                self.dev
+                    .write_bytes(ag_base + u64::from(ag.finobt_root) * bs, &fino_blk)?;
+            }
+        }
         // Encode AGF sector with exact measured XFS v5 offsets.
         let mut agf = [0u8; XFS_SB_SECTOR_SIZE];
         agf[0..4].copy_from_slice(&XFS_AGF_MAGIC.to_be_bytes());
