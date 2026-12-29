@@ -219,3 +219,37 @@ losetup -d "$aux_device"
 aux_device=
 cargo run --offline --release --quiet --example rootfs -- "$oracle" realtime "$work/aux.img"
 echo "PASS rootfs: Rust read file data from a Linux realtime device"
+
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
+truncate -s 768M "$oracle"
+cargo run --offline --release --quiet --example rootfs -- "$oracle" grow
+xfs_repair -n "$oracle"
+mount_image "$oracle" rw
+[[ $(stat -f -c '%b' "$mnt") -gt 131072 ]]
+unmount_image
+echo "PASS rootfs: Linux mounted a grown third AG"
+
+for rmap in 0 1; do
+    rm -f -- "$oracle"
+    truncate -s 512M "$oracle"
+    mkfs.xfs -f -q "${geometry[@]}" -m "crc=1,finobt=1,inobtcount=1,reflink=1,rmapbt=$rmap,bigtime=1" "$oracle"
+    cargo run --offline --release --quiet --example rootfs -- "$oracle" share
+    xfs_repair -n "$oracle"
+    mount_image "$oracle" rw
+    python3 - "$mnt" <<'PY'
+import os,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+assert (root/"original").read_bytes()==b"c"*12288
+assert (root/"clone").read_bytes()==b"c"*4096+b"cow"+b"c"*8189
+with (root/"clone").open("r+b") as f:
+    f.write(b"test")
+    os.fsync(f.fileno())
+assert (root/"original").read_bytes()==b"c"*12288
+PY
+    unmount_image
+    xfs_repair -n "$oracle"
+    echo "PASS rootfs: reflink, Rust and Linux COW, rmapbt=$rmap"
+done

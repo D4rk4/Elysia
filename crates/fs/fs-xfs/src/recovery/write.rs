@@ -122,7 +122,7 @@ impl Body {
 // file contents: data writes take a separate path from metadata writes.
 fn buffer_type(data: &[u8]) -> Result<u16> {
     match &data[..4] {
-        b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"BMA3" => Ok(4),
+        b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"BMA3" | b"RMB3" | b"R3FC" => Ok(4),
         b"XAGF" => Ok(5),
         b"XAFL" => Ok(6),
         b"XAGI" => Ok(7),
@@ -330,6 +330,10 @@ impl Batch {
         encoded.push(pos.clean(self.uuid)?);
         pos.advance(2)?;
         Ok(encoded)
+    }
+    pub(crate) fn prepare_growth(&mut self, old_end: u64) {
+        // No mappings exist in the old filesystem for these blocks.
+        self.data.append(&mut self.meta.split_off(&old_end));
     }
     pub(crate) fn check_space(&self) -> Result<()> {
         self.records().map(|_| ())

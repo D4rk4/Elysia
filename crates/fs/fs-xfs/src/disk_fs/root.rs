@@ -66,14 +66,34 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             }
             if fs.dirty {
                 let released = core::mem::take(&mut fs.dev.batch.as_mut().unwrap().freed);
+                let owners = if fs.shared_enabled() || fs.rmap_enabled() {
+                    Some(fs.ownership()?)
+                } else {
+                    None
+                };
+                let released = if let Some(ref o) = owners {
+                    o.released(released)?
+                } else {
+                    released
+                };
                 for (block, count) in released {
                     fs.release_blocks(block, count)?;
                 }
                 for n in 0..fs.ags.len() {
                     fs.persist_ag(n)?;
                 }
+                if let Some(ref o) = owners {
+                    fs.persist_owners(o)?;
+                }
                 fs.persist_superblocks()?;
                 fs.fsck_invariants()?;
+                if fs.sb.dblocks > backup.0.dblocks {
+                    fs.dev
+                        .batch
+                        .as_mut()
+                        .unwrap()
+                        .prepare_growth(backup.0.dblocks * 4096);
+                }
                 fs.dev.batch.as_ref().unwrap().check_space()?;
             }
             Ok(value)
@@ -211,8 +231,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             || sb.blocksize != 4096
             || sb.sectsize != 512
             || sb.inodesize != 512
-            || sb.features_ro_compat & !XFS_SB_FEAT_RO_COMPAT_FINOBT != 0
-            || sb.features_incompat != XFS_SB_FEAT_INCOMPAT_FTYPE
+            || sb.features_ro_compat & !15 != 0
+            || sb.features_incompat
+                & !(XFS_SB_FEAT_INCOMPAT_FTYPE
+                    | XFS_SB_FEAT_INCOMPAT_SPINODES
+                    | XFS_SB_FEAT_INCOMPAT_BIGTIME
+                    | XFS_SB_FEAT_INCOMPAT_NREXT64)
+                != 0
             || self.features_log_incompat != 0
             || self.sb_raw[192] != 0
             || read_be_u32(&self.sb_raw, 196) > 1
@@ -330,7 +355,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     ) -> Result<()> {
         let bs = u64::from(self.sb.blocksize);
         let old = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-        if !self.ongoing() || self.dev.batch.as_ref().is_some_and(|b| b.has_data(old)) {
+        if !self.ongoing()
+            || (!self.shared_enabled() && self.dev.batch.as_ref().is_some_and(|b| b.has_data(old)))
+        {
             return self.dev.write_data(old + inner as u64, data);
         }
         let (new, _) = self.alloc_blocks_any_ag((phys >> self.agblklog) as usize, 1)?;
@@ -471,5 +498,130 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             agi[head..head + 4].copy_from_slice(&agino.to_be_bytes());
         }
         Ok(())
+    }
+}
+
+impl<D: XfsBlockDevice> RootVolume<D> {
+    /// Extend the last AG and/or add whole AGs on a pre-expanded device.
+    /// New metadata beyond the old EOF is flushed before the geometry commit.
+    /// The caller must own the entire additional range.
+    pub fn grow(&mut self, blocks: u64) -> Result<()> {
+        self.transaction(|edit| {
+            let fs = &mut edit.fs;
+            if fs.rmap_enabled() || fs.shared_enabled() {
+                return Err(XfsError::UnsupportedVersion);
+            }
+            let old = fs.sb.dblocks;
+            let width = u64::from(fs.sb.agblocks);
+            if blocks <= old
+                || blocks > fs.dev.size_bytes() / 4096
+                || blocks % width != 0
+                || blocks / width > u64::from(u32::MAX - 1)
+            {
+                return Err(XfsError::InvalidGeometry);
+            }
+            let count = (blocks / width) as u32;
+            if count - fs.sb.agcount > 128 {
+                return Err(XfsError::NoSpace);
+            }
+            let last = fs.ags.last_mut().ok_or(XfsError::InvalidGeometry)?;
+            if last.length < fs.sb.agblocks {
+                let extra = width - u64::from(last.length);
+                last.free_tree.free(u64::from(last.length), extra)?;
+                last.length = fs.sb.agblocks;
+                fs.sb.fdblocks += extra;
+            }
+            for seqno in fs.sb.agcount..count {
+                let first = 4 + u32::from(fs.has_finobt);
+                fs.ags.push(AgState {
+                    seqno,
+                    length: fs.sb.agblocks,
+                    bnoroot: 1,
+                    cntroot: 2,
+                    bnolevel: 1,
+                    cntlevel: 1,
+                    flfirst: 1,
+                    fllast: 4,
+                    flcount: 4,
+                    fl_blocks: (first..first + 4).collect(),
+                    free_tree: FreeExtentTree::new(
+                        u64::from(first + 4),
+                        width - u64::from(first + 4),
+                    ),
+                    inobt_root: 3,
+                    inobt_level: 1,
+                    finobt_root: if fs.has_finobt { 4 } else { 0 },
+                    finobt_level: u32::from(fs.has_finobt),
+                    inobt_recs: Vec::new(),
+                    icount: 0,
+                    ifree: 0,
+                    newino: NULLAGINO,
+                    dirino: NULLAGINO,
+                    btreeblks: 0,
+                });
+                fs.sb.fdblocks += width - u64::from(first);
+            }
+            fs.sb.agcount = count;
+            fs.sb.dblocks = blocks;
+            fs.dirty = true;
+            Ok(())
+        })
+    }
+
+    /// Recompute primary summary counters from verified AG trees, on an
+    /// offline copy. No attempt is made to reconstruct damaged tree nodes.
+    pub fn repair_counters(dev: D) -> Result<D> {
+        let mut fs = DiskXfs::mount(dev)?;
+        fs.sb.icount = fs.ags.iter().map(|a| u64::from(a.icount)).sum();
+        fs.sb.ifree = fs.ags.iter().map(|a| u64::from(a.ifree)).sum();
+        fs.sb.fdblocks = fs
+            .ags
+            .iter()
+            .map(|a| a.free_tree.free_blocks() + u64::from(a.flcount) + u64::from(a.btreeblks))
+            .sum();
+        if !fs.check_profile()?.is_empty() {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        fs.dev.inner.flush()?;
+        fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
+        fs.persist_superblocks()?;
+        fs.dev.batch.take().unwrap().finish(&mut fs.dev.inner)?;
+        Ok(fs.into_device())
+    }
+}
+
+impl<D: XfsBlockDevice> Edit<'_, D> {
+    /// Clone written data extents into a new regular file, sharing storage
+    /// until either side changes. Names, permissions and attributes are separate.
+    pub fn reflink(&mut self, source: u64, parent: u64, name: &str, mode: u16) -> Result<u64> {
+        self.run(source, |fs| {
+            if !fs.shared_enabled() {
+                return Err(XfsError::UnsupportedVersion);
+            }
+            fs.check_user_inode(parent)?;
+            let src = fs.read_inode(source)?;
+            if src.ftype() != FileType::Regular {
+                return Err(XfsError::InvalidFileType);
+            }
+            let runs = fs
+                .load_data_extents(&src)?
+                .into_iter()
+                .filter(|e| e.state == ExtentState::Normal)
+                .collect::<Vec<_>>();
+            let ino = fs.create(parent, name, mode)?;
+            let mut clone = fs.read_inode(ino)?;
+            clone.size = src.size;
+            fs.rebuild_maps(&mut clone, &runs)?;
+            fs.write_inode(&clone)?;
+            for i in [source, ino] {
+                let off = fs.ino_to_byte_offset(i)?;
+                let mut raw = [0; 512];
+                fs.dev.read_bytes(off, &mut raw)?;
+                raw[127] |= 2;
+                xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
+                fs.dev.write_bytes(off, &raw)?;
+            }
+            Ok(ino)
+        })
     }
 }

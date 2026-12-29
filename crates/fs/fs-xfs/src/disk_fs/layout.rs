@@ -14,7 +14,7 @@ fn pointers(buf: &mut [u8], children: &[(u64, u64)]) {
 }
 
 impl<D: XfsBlockDevice> DiskXfs<D> {
-    fn map_blocks(&self, di: &RawDinode) -> Result<Vec<u64>> {
+    pub(super) fn map_blocks(&self, di: &RawDinode) -> Result<Vec<u64>> {
         if di.format != 3 {
             return Ok(Vec::new());
         }

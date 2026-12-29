@@ -38,6 +38,29 @@ fn main() {
     }
     let mut v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).expect("open root");
     let r = v.view().unwrap().superblock().rootino;
+    if env::args().nth(2).as_deref() == Some("grow") {
+        let width = u64::from(v.view().unwrap().superblock().agblocks);
+        v.grow(width * 3).unwrap();
+        v.unmount().unwrap();
+        return;
+    }
+    if env::args().nth(2).as_deref() == Some("share") {
+        let file = v
+            .transaction(|e| {
+                let i = e.create(r, "original", 0o600)?;
+                e.write(i, 0, &[99; 12288])?;
+                Ok(i)
+            })
+            .expect("create shared source");
+        let copy = v
+            .transaction(|e| e.reflink(file, r, "clone", 0o600))
+            .expect("reflink");
+        v.transaction(|e| e.write(copy, 4096, b"cow"))
+            .expect("unshare");
+        assert_eq!(v.view().unwrap().read(file, 4096, 3).unwrap(), b"ccc");
+        v.unmount().unwrap();
+        return;
+    }
     if env::args().nth(2).as_deref() == Some("recover") {
         assert!(v.view().unwrap().lookup(r, "after").is_ok());
         v.unmount().unwrap();

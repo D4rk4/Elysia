@@ -151,16 +151,20 @@ fn extent_record(r: &AllocRec) -> [u8; 16] {
     b[4..8].copy_from_slice(&r.blockcount.to_be_bytes());
     b
 }
-fn inode_record(r: &InobtRec) -> [u8; 16] {
+fn inode_record(r: &InobtRec, sparse: bool) -> [u8; 16] {
     let mut b = [0; 16];
     b[..4].copy_from_slice(&r.startino.to_be_bytes());
     b[4..8].copy_from_slice(&u32::from(r.freecount).to_be_bytes());
+    if sparse {
+        b[6] = 64;
+    }
     b[8..].copy_from_slice(&r.free_bitmap.to_be_bytes());
     b
 }
 
 impl<D: XfsBlockDevice> DiskXfs<D> {
     pub(super) fn repack_ag(&mut self, idx: usize) -> Result<()> {
+        let sparse = self.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_SPINODES != 0;
         let ag = &mut self.ags[idx];
         let base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * 4096;
         let bno = Tree {
@@ -189,11 +193,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         } else {
             &[bno, cnt, ino][..]
         };
-        for tree in trees {
-            tree.collect(&self.dev, base, ag, &self.meta_uuid, &mut pool)?;
-        }
-        for tree in trees {
-            pool.remove(&tree.root);
+        if ag.seqno < read_be_u32(&self.sb_raw, 88) {
+            for tree in trees {
+                tree.collect(&self.dev, base, ag, &self.meta_uuid, &mut pool)?;
+            }
+            for tree in trees {
+                pool.remove(&tree.root);
+            }
         }
         let old_inode = pool
             .len()
@@ -204,7 +210,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             .inobt_recs
             .iter()
             .filter(|r| r.freecount != 0)
-            .map(inode_record)
+            .map(|r| inode_record(r, sparse))
             .collect::<Vec<_>>();
         if self.has_finobt {
             inode_blocks += fino.extra(free_inodes.len());
@@ -255,7 +261,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             cnt,
             to_cntbt_order(&runs).iter().map(extent_record).collect(),
         )?;
-        ag.inobt_level = writer.write(ino, ag.inobt_recs.iter().map(inode_record).collect())?;
+        ag.inobt_level = writer.write(
+            ino,
+            ag.inobt_recs
+                .iter()
+                .map(|r| inode_record(r, sparse))
+                .collect(),
+        )?;
         if self.has_finobt {
             ag.finobt_level = writer.write(fino, free_inodes)?;
         }

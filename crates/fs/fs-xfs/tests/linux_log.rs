@@ -660,3 +660,22 @@ fn external_log_is_separate_and_required() {
     );
     assert!(DiskXfs::mount(both).unwrap().lookup(r, "external").is_ok());
 }
+
+#[test]
+fn rootfs_online_growth_and_counter_repair() {
+    use fs_xfs::crc32c::xfs_write_crc;
+    let mut image = trace().dev.into_inner();
+    image.resize(3 * 128 * 4096, 0);
+    let mut v = RootVolume::mount(MemBlockDevice::from_vec(image)).unwrap();
+    let before = v.view().unwrap().statfs().fdblocks;
+    assert_eq!(v.grow(512), Err(XfsError::InvalidGeometry));
+    v.grow(384).unwrap();
+    let mut image = v.unmount().unwrap().into_inner();
+    image[144..152].fill(0);
+    xfs_write_crc(&mut image[..512], 224);
+    assert!(RootVolume::mount(MemBlockDevice::from_vec(image.clone())).is_err());
+    let dev = RootVolume::repair_counters(MemBlockDevice::from_vec(image)).unwrap();
+    let v = RootVolume::mount(dev).unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before + 124);
+    assert_eq!(v.view().unwrap().statfs().agcount, 3);
+}

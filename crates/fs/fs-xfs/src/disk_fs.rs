@@ -8,6 +8,7 @@
 mod ag_tree;
 mod attrs;
 mod layout;
+mod owners;
 mod root;
 use crate::XfsError;
 use crate::ag::{XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC};
@@ -156,6 +157,7 @@ struct RawDinode {
     nextents: u32,
     anextents: u16,
     realtime: bool,
+    shared: bool,
     forkoff: u8, // in 8-byte units; 0 means no attr fork
     aformat: u8,
     atime_sec: i64,
@@ -286,8 +288,13 @@ impl RawDinode {
             nlink: read_be_u32(buf, 16),
             size: read_be_u64(buf, 56),
             nblocks: read_be_u64(buf, 64),
-            anextents: read_be_u16(buf, 80),
+            anextents: if read_be_u64(buf, 120) & 16 != 0 {
+                u16::try_from(read_be_u32(buf, 76)).map_err(|_| XfsError::Overflow)?
+            } else {
+                read_be_u16(buf, 80)
+            },
             realtime: read_be_u16(buf, 90) & 1 != 0,
+            shared: read_be_u64(buf, 120) & 2 != 0,
             nextents: if read_be_u64(buf, 120) & (1 << 4) != 0 {
                 u32::try_from(read_be_u64(buf, 24)).map_err(|_| XfsError::Overflow)?
             } else {
@@ -567,6 +574,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             nextents: 0,
             anextents: 0,
             realtime: false,
+            shared: false,
             forkoff: 0,
             aformat: 0,
             atime_sec: 0,
@@ -603,10 +611,14 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let dev = View::open(dev, original, &sb_buf)?;
         let raw = sb_buf;
         dev.read_bytes(0, &mut sb_buf)?;
-        // A replayed growfs or log relocation needs geometry revalidation
-        // before any further I/O. Refuse changes to the mapping for now.
-        if raw[..56] != sb_buf[..56]
-            || raw[84..100] != sb_buf[84..100]
+        // A committed growth may expose preinitialized allocation groups.
+        // AG width, journal location and all address translations stay fixed.
+        if raw[..8] != sb_buf[..8]
+            || raw[16..56] != sb_buf[16..56]
+            || read_be_u64(&sb_buf, 8) < original.dblocks
+            || read_be_u32(&sb_buf, 88) < original.agcount
+            || raw[84..88] != sb_buf[84..88]
+            || raw[92..100] != sb_buf[92..100]
             || raw[102..108] != sb_buf[102..108]
             || raw[120..125] != sb_buf[120..125]
             || raw[248..264] != sb_buf[248..264]
@@ -1116,6 +1128,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             nextents: 0,
             anextents: 0,
             realtime: false,
+            shared: false,
             forkoff: 0,
             aformat: 2, // XFS_DINODE_FMT_EXTENTS (default empty attr fork)
             atime_sec: 0,
@@ -1905,7 +1918,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 }
             }
         }
-        if has_any_overlap(&all_phys) {
+        if self.shared_enabled() || self.rmap_enabled() {
+            self.check_shared()?;
+        } else if has_any_overlap(&all_phys) {
             return Err(XfsError::ExtentOverlap);
         }
         if total_free != self.sb.fdblocks
@@ -1975,22 +1990,17 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             self.dev.read_bytes(off, &mut old)?;
             if old.starts_with(b"IN") {
                 if read_be_u16(&old, 2) != 0 && di.mode != 0 {
-                    for range in [
-                        6..8,
-                        20..32,
-                        36..40,
-                        44..48,
-                        52..56,
-                        72..76,
-                        84..96,
-                        104..112,
-                        120..152,
-                    ] {
+                    for range in [6..8, 20..32, 32..56, 72..76, 84..96, 104..112, 120..152] {
                         raw[range.clone()].copy_from_slice(&old[range]);
                     }
                 } else {
                     raw[92..96]
                         .copy_from_slice(&read_be_u32(&old, 92).wrapping_add(1).to_be_bytes());
+                }
+                if read_be_u64(&raw, 120) & 16 != 0 {
+                    raw[24..32].copy_from_slice(&u64::from(di.nextents).to_be_bytes());
+                    raw[76..80].copy_from_slice(&u32::from(di.anextents).to_be_bytes());
+                    raw[80..82].fill(0);
                 }
                 xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
             }
@@ -2392,6 +2402,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         // Encode AGF sector with exact measured XFS v5 offsets.
         let mut agf = [0u8; XFS_SB_SECTOR_SIZE];
+        if self.ongoing() && (self.shared_enabled() || self.rmap_enabled()) {
+            self.dev.read_bytes(ag_base + 512, &mut agf)?;
+            agf[208..216].fill(0);
+        }
         agf[0..4].copy_from_slice(&XFS_AGF_MAGIC.to_be_bytes());
         agf[4..8].copy_from_slice(&1u32.to_be_bytes());
         agf[8..12].copy_from_slice(&ag.seqno.to_be_bytes());
@@ -2428,6 +2442,25 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if self.has_finobt {
             agi[328..332].copy_from_slice(&ag.finobt_root.to_be_bytes());
             agi[332..336].copy_from_slice(&ag.finobt_level.to_be_bytes());
+        }
+        if self.ongoing() && self.sb.features_ro_compat & 8 != 0 {
+            let inode_nodes =
+                1 + usize::from(ag.inobt_level > 1) * ag.inobt_recs.len().div_ceil(252);
+            let free_nodes = if self.has_finobt {
+                1 + usize::from(ag.finobt_level > 1)
+                    * ag.inobt_recs
+                        .iter()
+                        .filter(|r| r.freecount != 0)
+                        .count()
+                        .div_ceil(252)
+            } else {
+                0
+            };
+            if ag.inobt_level > 2 || ag.finobt_level > 2 {
+                return Err(XfsError::NoSpace);
+            }
+            agi[336..340].copy_from_slice(&(inode_nodes as u32).to_be_bytes());
+            agi[340..344].copy_from_slice(&(free_nodes as u32).to_be_bytes());
         }
         if self.ongoing() {
             self.link_orphans(agno, &mut agi)?;
@@ -2493,6 +2526,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             sb_raw[232..240].copy_from_slice(&NULLFSBLOCK.to_be_bytes());
             sb_raw[248..264].copy_from_slice(&self.meta_uuid);
         }
+        let growing = self.ongoing() && read_be_u64(&sb_raw, 8) != self.sb.dblocks;
+        sb_raw[8..16].copy_from_slice(&self.sb.dblocks.to_be_bytes());
+        sb_raw[88..92].copy_from_slice(&self.sb.agcount.to_be_bytes());
         sb_raw[128..136].copy_from_slice(&self.sb.icount.to_be_bytes());
         sb_raw[136..144].copy_from_slice(&self.sb.ifree.to_be_bytes());
         sb_raw[144..152].copy_from_slice(&self.sb.fdblocks.to_be_bytes());
@@ -2500,7 +2536,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.sb_raw = sb_raw;
 
         let bs = u64::from(self.sb.blocksize);
-        for agno in 0..if self.dev.native { 1 } else { self.sb.agcount } {
+        for agno in 0..if self.dev.native && !growing {
+            1
+        } else {
+            self.sb.agcount
+        } {
             let off = u64::from(agno) * u64::from(self.sb.agblocks) * bs;
             self.dev.write_bytes(off, &sb_raw)?;
         }
