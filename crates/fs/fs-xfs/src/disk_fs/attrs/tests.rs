@@ -350,17 +350,21 @@ fn remote_values_have_disjoint_chunks_and_restart_at_offset_zero() {
 
 #[test]
 fn remote_name_size_and_hash_order_are_independent_of_namespace() {
+    // Hash order is a, z, aa. Both namespace order and lexical order differ.
     let attrs = Attrs::from([
         ("trusted.z".into(), alloc::vec![0;4096]),
         ("user.a".into(), alloc::vec![1;4096]),
+        ("user.aa".into(), alloc::vec![2;4096]),
     ]);
     let entries = sorted_entries(&attrs).unwrap();
     assert_eq!(entries[0].2, b"a");
     assert_eq!(entries[1].2, b"z");
+    assert_eq!(entries[2].2, b"aa");
     assert_eq!(entry_len(b"abcd", &entries[0].3[..]), (false, 15));
     let mut image = Image::new();
     image.store(&attrs);
     let leaf = image.block(0);
     assert_eq!(read_be_u32(&leaf, 80), xfs_da_hashname(b"a"));
     assert_eq!(read_be_u32(&leaf, 88), xfs_da_hashname(b"z"));
+    assert_eq!(read_be_u32(&leaf, 96), xfs_da_hashname(b"aa"));
 }
