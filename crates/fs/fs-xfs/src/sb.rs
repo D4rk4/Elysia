@@ -26,6 +26,10 @@ pub const XFS_POISON_U32: u32 = 0xFFFF_FFFF;
 /// All-ones 64-bit bus/media poison marker (`DAB-1213`).
 pub const XFS_POISON_U64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
+pub(crate) const FORMAT_UUID: [u8; 16] = [
+    0x45, 0x4c, 0x59, 0x53, 0x49, 0x41, 0x00, 0x05, 0x58, 0x46, 0x53, 0x05, 0x00, 0x00, 0x00, 0x01,
+];
+
 /// Parsed XFS v5 superblock fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Superblock {
@@ -106,10 +110,7 @@ impl Superblock {
         Ok(Self {
             blocksize,
             dblocks,
-            uuid: [
-                0x45, 0x4c, 0x59, 0x53, 0x49, 0x41, 0x00, 0x05, 0x58, 0x46, 0x53, 0x05, 0x00, 0x00,
-                0x00, 0x01,
-            ],
+            uuid: FORMAT_UUID,
             rootino: 128,
             agblocks,
             agcount,
@@ -151,9 +152,9 @@ impl Superblock {
         buf[128..136].copy_from_slice(&self.icount.to_be_bytes());
         buf[136..144].copy_from_slice(&self.ifree.to_be_bytes());
         buf[144..152].copy_from_slice(&self.fdblocks.to_be_bytes());
-        buf[200..204].copy_from_slice(&self.features_compat.to_be_bytes());
-        buf[204..208].copy_from_slice(&self.features_ro_compat.to_be_bytes());
-        buf[208..212].copy_from_slice(&self.features_incompat.to_be_bytes());
+        buf[208..212].copy_from_slice(&self.features_compat.to_be_bytes());
+        buf[212..216].copy_from_slice(&self.features_ro_compat.to_be_bytes());
+        buf[216..220].copy_from_slice(&self.features_incompat.to_be_bytes());
         xfs_write_crc(&mut buf, XFS_SB_CRC_OFFSET);
         buf
     }
@@ -241,9 +242,9 @@ impl Superblock {
             icount,
             ifree,
             fdblocks,
-            features_compat: read_be_u32(buf, 200),
-            features_ro_compat: read_be_u32(buf, 204),
-            features_incompat: read_be_u32(buf, 208),
+            features_compat: read_be_u32(buf, 208),
+            features_ro_compat: read_be_u32(buf, 212),
+            features_incompat: read_be_u32(buf, 216),
             crc: read_be_u32(buf, XFS_SB_CRC_OFFSET),
         })
     }

@@ -66,22 +66,26 @@ fn map_rw_xfs_err(err: RwXfsError) -> KernelError {
     }
 }
 
-fn rw_ftype_to_vfs(ft: RwFileType) -> FileType {
-    match ft {
+fn rw_ftype_to_vfs(ft: RwFileType) -> Result<FileType> {
+    Ok(match ft {
         RwFileType::Regular => FileType::File,
         RwFileType::Directory => FileType::Directory,
         RwFileType::Symlink => FileType::Symlink,
-    }
+        RwFileType::Fifo => FileType::Fifo,
+        RwFileType::Socket => FileType::Socket,
+        // A directory entry alone does not provide a device descriptor.
+        RwFileType::Block | RwFileType::Character => return Err(KernelError::NotSupported),
+    })
 }
 
-fn rw_attr_to_vfs(fs_id: u64, block_size: u32, attr: DiskInodeAttr) -> FileAttr {
-    FileAttr {
+fn rw_attr_to_vfs(fs_id: u64, block_size: u32, attr: DiskInodeAttr) -> Result<FileAttr> {
+    Ok(FileAttr {
         id: InodeId::from_fsid_and_inodeid(fs_id, attr.ino),
         size: attr.size,
         blocks: attr.nblocks,
         block_size,
         permissions: FilePermissions::from_bits_retain(attr.mode & 0o7777),
-        file_type: rw_ftype_to_vfs(attr.ftype),
+        file_type: rw_ftype_to_vfs(attr.ftype)?,
         nlinks: attr.nlink,
         uid: Uid::new(attr.uid),
         gid: Gid::new(attr.gid),
@@ -89,7 +93,7 @@ fn rw_attr_to_vfs(fs_id: u64, block_size: u32, attr: DiskInodeAttr) -> FileAttr 
         mtime: Duration::from_secs(u64::try_from(attr.mtime_sec).unwrap_or(0)),
         ctime: Duration::from_secs(u64::try_from(attr.ctime_sec).unwrap_or(0)),
         ..Default::default()
-    }
+    })
 }
 
 /// Dirty-tracking in-memory block mirror for synchronous `fs_xfs::DiskXfs` ops.
@@ -287,18 +291,21 @@ impl FilesystemDriver for XfsFsDriver {
         if blk_sz == 0 {
             return Err(KernelError::InvalidValue);
         }
-        // Prefer RW XFS v5 mount via `fs-xfs::DiskXfs` when device size fits the mirror cap.
+        // Keep a recovered view even on read-only v5 mounts. The older parser
+        // reads unmodified home blocks, which can predate journal replay.
         if let Some(size_bytes) = dev.size_bytes()
             && (512..=MAX_RW_XFS_MIRROR_BYTES).contains(&size_bytes)
             && size_bytes.is_multiple_of(blk_sz as u64)
         {
             let mut img = vec![0u8; size_bytes as usize];
             if dev.read(0, &mut img).await.is_ok() {
+                let v5 = img.get(..4) == Some(b"XFSB") && img[101] & 15 == 5;
                 let mirror = DirtyMirrorDev::new(img, blk_sz);
-                if let Ok(disk_fs) = DiskXfs::mount(mirror)
-                    && !disk_fs.is_read_only()
-                    && disk_fs.fsck_invariants().is_ok()
-                {
+                if v5 {
+                    let disk_fs = DiskXfs::mount(mirror).map_err(map_rw_xfs_err)?;
+                    if !disk_fs.is_read_only() {
+                        disk_fs.fsck_invariants().map_err(map_rw_xfs_err)?;
+                    }
                     let root_ino = disk_fs.superblock().rootino;
                     let block_size = disk_fs.superblock().blocksize;
                     let backend = Arc::new(RwXfsBackend {
@@ -795,7 +802,7 @@ impl Filesystem for XfsRwFilesystem {
             id: self.backend.fs_id,
             name_length: 255,
             fragment_size: u64::from(st.blocksize),
-            flags: 0,
+            flags: if st.read_only { 1 } else { 0 },
         })
     }
 }
@@ -850,11 +857,7 @@ impl Inode for XfsRwInode {
             .lock_save_irq()
             .getattr(self.ino)
             .map_err(map_rw_xfs_err)?;
-        Ok(rw_attr_to_vfs(
-            self.backend.fs_id,
-            self.backend.block_size,
-            attr,
-        ))
+        rw_attr_to_vfs(self.backend.fs_id, self.backend.block_size, attr)
     }
 
     async fn setattr(&self, attr: FileAttr) -> Result<()> {
@@ -998,7 +1001,7 @@ impl Inode for XfsRwInode {
             entries.push(Dirent::new(
                 e.name,
                 InodeId::from_fsid_and_inodeid(self.backend.fs_id, e.ino),
-                rw_ftype_to_vfs(e.ftype),
+                rw_ftype_to_vfs(e.ftype)?,
                 idx as u64,
             ));
         }

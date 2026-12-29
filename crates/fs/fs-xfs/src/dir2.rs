@@ -17,7 +17,7 @@ pub const XFS_DIR3_DATA_HDR_SIZE: usize = 64;
 pub const XFS_DIR3_DATA_CRC_OFFSET: usize = 4;
 /// Unused directory slot tag (`0xFFFF`).
 pub const XFS_DIR2_DATA_FREE_TAG: u16 = 0xffff;
-/// Logical block offset where `dir2` leaf blocks start (`32 GiB`).
+/// Logical byte offset where `dir2` leaf blocks start (`32 GiB`).
 pub const XFS_DIR2_LEAF_OFFSET: u64 = 32 * 1024 * 1024 * 1024;
 /// Maximum byte offset allowed in shortform directory representation.
 pub const XFS_DIR2_SF_MAX_BYTES: usize = 156;
@@ -50,6 +50,10 @@ fn ftype_from_u8(v: u8) -> Result<FileType, XfsError> {
     match v {
         1 => Ok(FileType::Regular),
         2 => Ok(FileType::Directory),
+        3 => Ok(FileType::Character),
+        4 => Ok(FileType::Block),
+        5 => Ok(FileType::Fifo),
+        6 => Ok(FileType::Socket),
         7 => Ok(FileType::Symlink),
         _ => Err(XfsError::InvalidFileType),
     }
@@ -61,7 +65,7 @@ fn ftype_from_u8(v: u8) -> Result<FileType, XfsError> {
 /// automatically based on `parent_ino` and entry inode numbers.
 ///
 /// # Errors
-/// Returns [`XfsError::NoSpace`] if the encoded form exceeds `max_bytes` or `entries.len() > 255`.
+/// Returns [`XfsError::NoSpace`] if the encoded form exceeds `max_bytes` or either count exceeds 255.
 pub fn encode_sf_dir(
     parent_ino: u64,
     entries: &[DirEntry],
@@ -70,7 +74,12 @@ pub fn encode_sf_dir(
     if entries.len() > u8::MAX as usize {
         return Err(XfsError::NoSpace);
     }
-    let use_i8 = parent_ino > u32::MAX as u64 || entries.iter().any(|e| e.ino > u32::MAX as u64);
+    // count excludes the parent. i8count includes it and selects one common
+    // field width for all inode numbers in this directory.
+    let i8count = usize::from(parent_ino > u32::MAX as u64)
+        + entries.iter().filter(|e| e.ino > u32::MAX as u64).count();
+    let i8count = u8::try_from(i8count).map_err(|_| XfsError::NoSpace)?;
+    let use_i8 = i8count != 0;
     let ino_bytes = if use_i8 { 8usize } else { 4usize };
     let mut size = 2 + ino_bytes;
     for e in entries {
@@ -83,13 +92,11 @@ pub fn encode_sf_dir(
         return Err(XfsError::NoSpace);
     }
     let mut out = Vec::with_capacity(size);
+    out.push(entries.len() as u8);
+    out.push(i8count);
     if use_i8 {
-        out.push(0u8);
-        out.push(entries.len() as u8);
         out.extend_from_slice(&parent_ino.to_be_bytes());
     } else {
-        out.push(entries.len() as u8);
-        out.push(0u8);
         out.extend_from_slice(&(parent_ino as u32).to_be_bytes());
     }
     // XFS dir3 shortform offset hints mirror block offsets after `.` (16 B at 64) and `..` (16 B at 80).
@@ -113,20 +120,24 @@ pub fn encode_sf_dir(
 /// Decodes an XFS v2/v3 shortform directory (`ftype` enabled), returning `(parent_ino, entries)`.
 ///
 /// # Errors
-/// Returns [`XfsError`] on truncation, invalid name, or unsupported file type.
+/// Returns [`XfsError`] on truncation, invalid counts, invalid name, or unsupported file type.
 pub fn decode_sf_dir(buf: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsError> {
     if buf.len() < 6 {
         return Err(XfsError::BufferTooShort);
     }
-    let count4 = buf[0] as usize;
-    let count8 = buf[1] as usize;
-    let (use_i8, count, parent_ino, mut off) = if count8 > 0 {
+    let count = usize::from(buf[0]);
+    let i8count = usize::from(buf[1]);
+    if i8count > count + 1 {
+        return Err(XfsError::InvalidGeometry);
+    }
+    let use_i8 = i8count != 0;
+    let (parent_ino, mut off) = if use_i8 {
         if buf.len() < 10 {
             return Err(XfsError::BufferTooShort);
         }
-        (true, count8, read_be_u64(buf, 2), 10usize)
+        (read_be_u64(buf, 2), 10usize)
     } else {
-        (false, count4, u64::from(read_be_u32(buf, 2)), 6usize)
+        (u64::from(read_be_u32(buf, 2)), 6usize)
     };
     let ino_bytes = if use_i8 { 8usize } else { 4usize };
     let mut entries = Vec::with_capacity(count);
@@ -356,6 +367,9 @@ pub fn decode_dir3_block(
             off += len;
             continue;
         }
+        if off + dir_entry_aligned_len(1) > data_end {
+            return Err(XfsError::BufferTooShort);
+        }
         let ino = read_be_u64(buf, off);
         let namelen = buf[off + 8] as usize;
         let step = dir_entry_aligned_len(namelen);
@@ -382,9 +396,234 @@ pub fn decode_dir3_block(
     Ok((parent, out))
 }
 
+/// Read directory data in logical extent order. One directory block may
+/// span multiple discontiguous filesystem extents, but has only one CRC.
+pub(crate) fn read_dir_blocks<D: crate::block_dev::XfsBlockDevice>(
+    dev: &D,
+    sb: &crate::sb::Superblock,
+    dirblklog: u8,
+    exts: &[crate::extent::Extent],
+    ino: u64,
+    uuid: &[u8; 16],
+) -> Result<(Option<u64>, Vec<DirEntry>), XfsError> {
+    let bs = u64::from(sb.blocksize);
+    let span = 1u64
+        .checked_shl(u32::from(dirblklog))
+        .ok_or(XfsError::InvalidGeometry)?;
+    let dirsize = bs
+        .checked_mul(span)
+        .filter(|&size| bs != 0 && size <= u64::from(crate::sb::XFS_MAX_BLOCKSIZE))
+        .ok_or(XfsError::InvalidGeometry)?;
+    let agblklog = (u32::BITS - sb.agblocks.saturating_sub(1).leading_zeros()) as u8;
+    let leaf = XFS_DIR2_LEAF_OFFSET / bs;
+    let mut block = alloc::vec![0; dirsize as usize];
+    let mut next = 0;
+    let mut parent = None;
+    let mut entries = Vec::new();
+    for ext in exts {
+        // Leaf, node and free-space blocks live in higher address regions.
+        if ext.start_off >= leaf || ext.state == crate::extent::ExtentState::Unwritten {
+            continue;
+        }
+        // Holes may only separate complete directory blocks.
+        if ext.start_off < next
+            || (ext.start_off != next && (next % span != 0 || ext.start_off % span != 0))
+        {
+            return Err(XfsError::InvalidGeometry);
+        }
+        next = ext.start_off;
+        let count = u64::from(ext.block_count).min(leaf - next);
+        for i in 0..count {
+            let fsb = ext.start_block.checked_add(i).ok_or(XfsError::Overflow)?;
+            let offset = crate::disk_fs::fsbno_to_byte(fsb, agblklog, sb.agblocks, bs)?;
+            if offset / bs >= sb.dblocks {
+                return Err(XfsError::InvalidGeometry);
+            }
+            let pos = ((next % span) * bs) as usize;
+            dev.read_bytes(offset, &mut block[pos..pos + bs as usize])?;
+            next += 1;
+            if next % span == 0 {
+                let (p, items) = decode_dir3_block(&block, ino, uuid)?;
+                parent = p.or(parent);
+                entries.extend(items);
+            }
+        }
+    }
+    if next % span != 0 {
+        return Err(XfsError::InvalidGeometry);
+    }
+    Ok((parent, entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_dev::{MemBlockDevice, XfsBlockDevice};
+    use crate::extent::Extent;
+    use crate::sb::Superblock;
+
+    fn extent(start_off: u64, start_block: u64, block_count: u32) -> Extent {
+        Extent {
+            state: crate::extent::ExtentState::Normal,
+            start_off,
+            start_block,
+            block_count,
+        }
+    }
+
+    #[test]
+    fn read_fragmented_directory_blocks_and_skip_indexes() {
+        let sb = Superblock::new(1024, 512, 2, 24).unwrap();
+        let mut dev = MemBlockDevice::new(48 * 1024);
+        let alpha = DirEntry {
+            ino: 65,
+            ftype: FileType::Regular,
+            name: "alpha".into(),
+        };
+        let beta = DirEntry {
+            ino: 66,
+            ftype: FileType::Directory,
+            name: "beta".into(),
+        };
+        // The data encoder only accepts ordinary names. Install ".." as on disk.
+        let parent = DirEntry {
+            ino: 42,
+            ftype: FileType::Directory,
+            name: "pp".into(),
+        };
+        let mut first =
+            encode_dir3_data_block(2048, 8, 0, sb.uuid, 64, &[parent, alpha.clone()]).unwrap();
+        first[73..75].copy_from_slice(b"..");
+        assert!(xfs_write_crc(&mut first, XFS_DIR3_DATA_CRC_OFFSET));
+        let second =
+            encode_dir3_data_block(2048, 56, 0, sb.uuid, 64, core::slice::from_ref(&beta)).unwrap();
+        dev.write_bytes(4 * 1024, &first[..1024]).unwrap();
+        dev.write_bytes(27 * 1024, &first[1024..]).unwrap();
+        dev.write_bytes(28 * 1024, &second).unwrap();
+
+        // AG 1 starts at encoded FSB 32, physical block 24. Index mappings
+        // deliberately point outside the device so even a speculative read fails.
+        let leaf = XFS_DIR2_LEAF_OFFSET / 1024;
+        let exts = [
+            extent(0, 4, 1),
+            extent(1, 35, 3),
+            extent(leaf, 99, 2),
+            extent(2 * leaf, 101, 2),
+        ];
+        assert_eq!(
+            read_dir_blocks(&dev, &sb, 1, &exts, 64, &sb.uuid),
+            Ok((Some(42), alloc::vec![alpha, beta]))
+        );
+        dev.write_bytes(29 * 1024, &[1]).unwrap();
+        assert_eq!(
+            read_dir_blocks(&dev, &sb, 1, &exts, 64, &sb.uuid),
+            Err(XfsError::BadCrc)
+        );
+    }
+
+    #[test]
+    fn read_single_block_and_skip_leaf_and_free_space() {
+        let sb = Superblock::new(4096, 512, 1, 16).unwrap();
+        let block = encode_dir3_block(4096, 0, 0, sb.uuid, 64, 42, &[]).unwrap();
+        let dev = MemBlockDevice::from_vec(block);
+        let leaf = XFS_DIR2_LEAF_OFFSET / 4096;
+        let exts = [extent(0, 0, 1), extent(leaf, 5, 1), extent(2 * leaf, 6, 1)];
+        assert_eq!(
+            read_dir_blocks(&dev, &sb, 0, &exts, 64, &sb.uuid),
+            Ok((Some(42), Vec::new()))
+        );
+    }
+
+    #[test]
+    fn read_skips_whole_holes_and_clips_extents_at_the_leaf_boundary() {
+        let sb = Superblock::new(1024, 512, 1, 16).unwrap();
+        let block = encode_dir3_data_block(2048, 0, 0, sb.uuid, 64, &[]).unwrap();
+        let dev = MemBlockDevice::from_vec(block);
+        let leaf = XFS_DIR2_LEAF_OFFSET / 1024;
+        let exts = [
+            Extent {
+                state: crate::extent::ExtentState::Unwritten,
+                ..extent(0, 8, 2)
+            },
+            extent(leaf - 2, 0, 4),
+        ];
+        assert_eq!(
+            read_dir_blocks(&dev, &sb, 1, &exts, 64, &sb.uuid),
+            Ok((None, Vec::new()))
+        );
+        assert_eq!(
+            read_dir_blocks(&dev, &sb, 1, &exts, 63, &sb.uuid),
+            Err(XfsError::InvalidGeometry)
+        );
+    }
+
+    #[test]
+    fn read_rejects_partial_or_oversized_directory_blocks() {
+        let sb = Superblock::new(4096, 512, 1, 16).unwrap();
+        let block = encode_dir3_data_block(4096, 0, 0, sb.uuid, 64, &[]).unwrap();
+        let dev = MemBlockDevice::from_vec(block);
+        for log in [1, 5, u8::MAX] {
+            assert_eq!(
+                read_dir_blocks(&dev, &sb, log, &[extent(0, 0, 1)], 64, &sb.uuid),
+                Err(XfsError::InvalidGeometry)
+            );
+        }
+        let hole = [extent(0, 0, 1), extent(3, 0, 1)];
+        assert_eq!(
+            read_dir_blocks(&dev, &sb, 1, &hole, 64, &sb.uuid),
+            Err(XfsError::InvalidGeometry)
+        );
+    }
+
+    #[test]
+    fn truncated_data_record_has_no_name_length() {
+        let mut block = encode_dir3_data_block(1024, 0, 0, [0; 16], 64, &[]).unwrap();
+        block[66..68].copy_from_slice(&952u16.to_be_bytes());
+        assert!(xfs_write_crc(&mut block, XFS_DIR3_DATA_CRC_OFFSET));
+        assert_eq!(
+            decode_dir3_block(&block, 64, &[0; 16]),
+            Err(XfsError::BufferTooShort)
+        );
+    }
+
+    #[test]
+    fn shortform_mixed_inode_widths_use_linux_counts() {
+        let large = 0x1_0000_0042u64;
+        // Two entries, only the second requires a wide inode. All three
+        // inode fields (including the parent) are stored in eight bytes.
+        let raw = [
+            2, 1, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 96, b'a', 1, 0, 0, 0, 0, 0, 0, 0, 65, 1, 0, 112,
+            b'b', 2, 0, 0, 0, 1, 0, 0, 0, 66,
+        ];
+        let entries = alloc::vec![
+            DirEntry {
+                ino: 65,
+                ftype: FileType::Regular,
+                name: "a".into()
+            },
+            DirEntry {
+                ino: large,
+                ftype: FileType::Directory,
+                name: "b".into()
+            },
+        ];
+        assert_eq!(decode_sf_dir(&raw), Ok((64, entries.clone())));
+        assert_eq!(encode_sf_dir(64, &entries, raw.len()).unwrap(), raw);
+        let wide_parent = encode_sf_dir(large, &entries, raw.len()).unwrap();
+        assert_eq!(&wide_parent[..2], &[2, 2]);
+        assert_eq!(decode_sf_dir(&wide_parent), Ok((large, entries)));
+    }
+
+    #[test]
+    fn shortform_empty_directory_counts_wide_parent() {
+        let parent = 0x1_0000_0042u64;
+        let raw = [0, 1, 0, 0, 0, 1, 0, 0, 0, 66];
+        assert_eq!(decode_sf_dir(&raw), Ok((parent, Vec::new())));
+        assert_eq!(encode_sf_dir(parent, &[], raw.len()).unwrap(), raw);
+        let mut bad = raw;
+        bad[1] = 2;
+        assert_eq!(decode_sf_dir(&bad), Err(XfsError::InvalidGeometry));
+    }
 
     #[test]
     fn dir2_sf_and_xdb3_roundtrip_and_crc_tamper() {

@@ -399,6 +399,16 @@ pub fn decode_bmbt_leaf(
     expected_owner_ino: u64,
     expected_uuid: &[u8; 16],
 ) -> Result<Vec<Extent>, XfsError> {
+    verify_bmbt_header(buf, 0, expected_owner_ino, expected_uuid)?;
+    decode_bmbt_records(buf)
+}
+
+fn verify_bmbt_header(
+    buf: &[u8],
+    expected_level: u16,
+    expected_owner_ino: u64,
+    expected_uuid: &[u8; 16],
+) -> Result<(), XfsError> {
     if buf.len() < XFS_BTREE_LBLOCK_CRC_LEN {
         return Err(XfsError::BufferTooShort);
     }
@@ -409,7 +419,7 @@ pub fn decode_bmbt_leaf(
         return Err(XfsError::BadCrc);
     }
     let level = read_be_u16(buf, 4);
-    if level != 0 {
+    if level != expected_level {
         return Err(XfsError::InvalidGeometry);
     }
     let mut uuid = [0u8; 16];
@@ -417,6 +427,10 @@ pub fn decode_bmbt_leaf(
     if &uuid != expected_uuid || read_be_u64(buf, 56) != expected_owner_ino {
         return Err(XfsError::InvalidGeometry);
     }
+    Ok(())
+}
+
+fn decode_bmbt_records(buf: &[u8]) -> Result<Vec<Extent>, XfsError> {
     let count = read_be_u16(buf, 6) as usize;
     let end = XFS_BTREE_LBLOCK_CRC_LEN
         .checked_add(count.checked_mul(16).ok_or(XfsError::Overflow)?)
@@ -432,6 +446,151 @@ pub fn decode_bmbt_leaf(
         exts.push(Extent::decode(raw)?);
     }
     Ok(exts)
+}
+
+/// A pending child and the first logical block its parent key promises.
+struct BmbtChild {
+    level: u16,
+    key: u64,
+    fsb: u64,
+}
+
+fn push_bmbt_children(
+    pending: &mut Vec<BmbtChild>,
+    slots: &[u8],
+    count: usize,
+    level: u16,
+    parent_key: Option<u64>,
+    remaining: usize,
+) -> Result<(), XfsError> {
+    // Both bmdr and BMA3 place pointers after *all* available key slots.
+    let capacity = slots.len() / 16;
+    if count == 0 || count > capacity || pending.len() + count > remaining {
+        return Err(XfsError::InvalidGeometry);
+    }
+    if parent_key.is_some_and(|key| key != read_be_u64(slots, 0)) {
+        return Err(XfsError::InvalidGeometry);
+    }
+    // Reverse insertion makes the iterative traversal visit leaves in file order.
+    let mut upper = 1u64 << 54;
+    for i in (0..count).rev() {
+        let key = read_be_u64(slots, i * 8);
+        if key >= upper {
+            return Err(XfsError::InvalidGeometry);
+        }
+        upper = key;
+        pending.push(BmbtChild {
+            level: level - 1,
+            key,
+            fsb: read_be_u64(slots, (capacity + i) * 8),
+        });
+    }
+    Ok(())
+}
+
+/// Reads the complete data-fork BMBT without modifying any on-disk blocks.
+pub(crate) fn read_bmbt<D: crate::block_dev::XfsBlockDevice>(
+    dev: &D,
+    sb: &crate::sb::Superblock,
+    agblklog: u8,
+    root: &[u8],
+    ino: u64,
+    uuid: &[u8; 16],
+    nextents: u32,
+) -> Result<Vec<Extent>, XfsError> {
+    if root.len() < 4 {
+        return Err(XfsError::BufferTooShort);
+    }
+    let level = read_be_u16(root, 0);
+    if !(1..XFS_BTREE_MAXLEVELS).contains(&level)
+        || sb.agblocks < 2
+        || u32::from(agblklog) != 32 - (sb.agblocks - 1).leading_zeros()
+        || !sb.blocksize.is_power_of_two()
+        || !(crate::sb::XFS_MIN_BLOCKSIZE..=crate::sb::XFS_MAX_BLOCKSIZE).contains(&sb.blocksize)
+    {
+        return Err(XfsError::InvalidGeometry);
+    }
+    // An XFS fsblock encodes (AG number, AG block). Padding between
+    // non-power-of-two AGs is not addressable, and the final AG can be short.
+    let byte_offset = |fsb: u64, blocks: u32| -> Result<u64, XfsError> {
+        let ag = fsb >> agblklog;
+        let rel = fsb & ((1u64 << agblklog) - 1);
+        let width = u64::from(sb.agblocks);
+        let len = u64::from(blocks);
+        if ag >= u64::from(sb.agcount) || rel == 0 || rel + len > width {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let start = ag * width + rel;
+        if start + len > sb.dblocks {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let bs = u64::from(sb.blocksize);
+        let end = (start + len).checked_mul(bs).ok_or(XfsError::Overflow)?;
+        if end > dev.size_bytes() {
+            return Err(XfsError::InvalidGeometry);
+        }
+        Ok(start * bs)
+    };
+    let expected = nextents as usize;
+    let mut pending = Vec::new();
+    push_bmbt_children(
+        &mut pending,
+        &root[4..],
+        usize::from(read_be_u16(root, 2)),
+        level,
+        None,
+        expected,
+    )?;
+    let mut visited = alloc::collections::BTreeSet::new();
+    let mut buf = alloc::vec![0; sb.blocksize as usize];
+    let mut out = Vec::new();
+    let mut logical_end = 0;
+    while let Some(child) = pending.pop() {
+        let offset = byte_offset(child.fsb, 1)?;
+        if !visited.insert(child.fsb) {
+            return Err(XfsError::InvalidGeometry);
+        }
+        dev.read_bytes(offset, &mut buf)?;
+        verify_bmbt_header(&buf, child.level, ino, uuid)?;
+        if read_be_u64(&buf, 24) != offset / 512 {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let count = usize::from(read_be_u16(&buf, 6));
+        let remaining = expected - out.len();
+        if child.level > 0 {
+            push_bmbt_children(
+                &mut pending,
+                &buf[XFS_BTREE_LBLOCK_CRC_LEN..],
+                count,
+                child.level,
+                Some(child.key),
+                remaining,
+            )?;
+            continue;
+        }
+        if count == 0 || count + pending.len() > remaining {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let leaf = decode_bmbt_records(&buf)?;
+        if leaf[0].start_off != child.key {
+            return Err(XfsError::InvalidGeometry);
+        }
+        for extent in leaf {
+            byte_offset(extent.start_block, extent.block_count)?;
+            if extent.start_off < logical_end {
+                return Err(XfsError::ExtentOverlap);
+            }
+            logical_end = extent.start_off + u64::from(extent.block_count);
+            if logical_end > 1u64 << 54 {
+                return Err(XfsError::InvalidGeometry);
+            }
+            out.push(extent);
+        }
+    }
+    if out.len() != expected {
+        return Err(XfsError::InvalidGeometry);
+    }
+    Ok(out)
 }
 
 /// Decodes a `bnobt`/`cntbt` child pointer list from an internal (level > 0) short-form block.
@@ -580,5 +739,143 @@ mod tests {
             decode_inobt_leaf(&raw_i, XFS_IBT_CRC_MAGIC, 0, &uuid).unwrap(),
             alloc::vec![irec]
         );
+    }
+}
+
+#[cfg(test)]
+mod bmbt_tests {
+    use super::*;
+    use crate::block_dev::{MemBlockDevice, XfsBlockDevice};
+    use crate::extent::ExtentState;
+    use crate::sb::Superblock;
+
+    const UUID: [u8; 16] = [9; 16];
+    const INO: u64 = 128;
+
+    fn extent(start_off: u64, start_block: u64) -> Extent {
+        Extent {
+            state: ExtentState::Normal,
+            start_off,
+            start_block,
+            block_count: 2,
+        }
+    }
+
+    fn branch(buf: &mut [u8], level: u16, children: &[(u64, u64)]) {
+        let header = if buf.len() == 1024 {
+            XFS_BTREE_LBLOCK_CRC_LEN
+        } else {
+            4
+        };
+        let off = if header == 4 { 0 } else { 4 };
+        buf[off..off + 2].copy_from_slice(&level.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&(children.len() as u16).to_be_bytes());
+        let ptr = header + (buf.len() - header) / 16 * 8;
+        for (i, (key, fsb)) in children.iter().enumerate() {
+            buf[header + i * 8..header + i * 8 + 8].copy_from_slice(&key.to_be_bytes());
+            buf[ptr + i * 8..ptr + i * 8 + 8].copy_from_slice(&fsb.to_be_bytes());
+        }
+    }
+
+    fn put(dev: &mut MemBlockDevice, block: u64, mut buf: Vec<u8>) {
+        assert!(xfs_write_crc(&mut buf, XFS_BTREE_LBLOCK_CRC_OFFSET));
+        dev.write_bytes(block * 1024, &buf).unwrap();
+    }
+
+    fn tree() -> (MemBlockDevice, [u8; 52]) {
+        let mut dev = MemBlockDevice::new(44 * 1024);
+        let mut root = [0; 52];
+        branch(&mut root, 2, &[(1, 8)]);
+        let mut node = encode_bmbt_leaf(1024, 16, 0, UUID, INO, &[]).unwrap();
+        // AG 1 starts at physical block 24 but encoded fsblock 32.
+        branch(&mut node, 1, &[(1, 9), (6, 40)]);
+        put(&mut dev, 8, node);
+        for (block, rec) in [(9, extent(1, 12)), (32, extent(6, 45))] {
+            put(
+                &mut dev,
+                block,
+                encode_bmbt_leaf(1024, block * 2, 0, UUID, INO, &[rec]).unwrap(),
+            );
+        }
+        (dev, root)
+    }
+
+    fn read(dev: &MemBlockDevice, root: &[u8], count: u32) -> Result<Vec<Extent>, XfsError> {
+        let mut sb = Superblock::new(1024, 512, 2, 24).unwrap();
+        sb.dblocks = 44;
+        read_bmbt(dev, &sb, 5, root, INO, &UUID, count)
+    }
+
+    #[test]
+    fn reads_multilevel_and_single_level_in_file_order() {
+        let (dev, mut root) = tree();
+        let expected = alloc::vec![extent(1, 12), extent(6, 45)];
+        assert_eq!(read(&dev, &root, 2).unwrap(), expected);
+        branch(&mut root, 1, &[(1, 9), (6, 40)]);
+        assert_eq!(read(&dev, &root, 2).unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_bad_levels_count_keys_and_addresses() {
+        let (dev, mut root) = tree();
+        assert_eq!(read(&dev, &root[..3], 2), Err(XfsError::BufferTooShort));
+        for count in [0, 1, 3] {
+            assert!(read(&dev, &root, count).is_err());
+        }
+        for level in [0, 1, 3, XFS_BTREE_MAXLEVELS] {
+            branch(&mut root, level, &[(1, 8)]);
+            assert!(read(&dev, &root, 2).is_err());
+        }
+        for ptr in [0, 24, 52, 64, NULLFSBLOCK] {
+            branch(&mut root, 2, &[(1, ptr)]);
+            assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
+        }
+        branch(&mut root, 2, &[(2, 8)]);
+        assert!(read(&dev, &root, 2).is_err());
+        branch(&mut root, 1, &[(6, 40), (1, 9)]);
+        assert!(read(&dev, &root, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_crc_identity_cycles_and_shared_children() {
+        let (mut dev, root) = tree();
+        let original = dev.as_slice()[8192..9216].to_vec();
+        dev.write_bytes(8192 + 500, &[1]).unwrap();
+        assert_eq!(read(&dev, &root, 2), Err(XfsError::BadCrc));
+        for off in [24, 40, 56] {
+            let mut buf = original.clone();
+            buf[off] ^= 1;
+            put(&mut dev, 8, buf);
+            assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
+        }
+        for ptr in [8, 9] {
+            let mut buf = original.clone();
+            branch(&mut buf, 1, &[(1, 9), (6, ptr)]);
+            put(&mut dev, 8, buf);
+            assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
+        }
+    }
+
+    #[test]
+    fn rejects_extent_overrun_and_overlap_between_leaves() {
+        let (mut dev, root) = tree();
+        for start in [23, 51] {
+            put(
+                &mut dev,
+                9,
+                encode_bmbt_leaf(1024, 18, 0, UUID, INO, &[extent(1, start)]).unwrap(),
+            );
+            assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
+        }
+        let long = Extent {
+            block_count: 6,
+            ..extent(1, 12)
+        };
+        put(
+            &mut dev,
+            9,
+            encode_bmbt_leaf(1024, 18, 0, UUID, INO, &[long]).unwrap(),
+        );
+        assert_eq!(read(&dev, &root, 2), Err(XfsError::ExtentOverlap));
     }
 }

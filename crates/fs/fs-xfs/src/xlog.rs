@@ -1,4 +1,4 @@
-//! On-disk XFS v5 internal journal (`XLOG` / CIL) ring writer, checkpoint, and replay.
+//! Elysia private journal frames. Native Linux logs are handled separately.
 
 use crate::XfsError;
 use crate::block_dev::XfsBlockDevice;
@@ -71,15 +71,6 @@ impl XlogFrame {
         let magic = read_be_u32(buf, 0);
         if magic == 0 {
             return Ok(None);
-        }
-        // Recognize a native XFS v5 log record header (`0xFEED_BABE`) whose UUID
-        // matches at byte offset 304..320 as an already-clean log head.
-        if magic == XLOG_NATIVE_HEADER_MAGIC && buf.len() >= 320 {
-            let mut nuuid = [0u8; 16];
-            nuuid.copy_from_slice(&buf[304..320]);
-            if &nuuid == expected_uuid {
-                return Ok(None);
-            }
         }
         if magic != XLOG_HEADER_MAGIC_NUM {
             return Err(XfsError::InvalidLogRecord);
@@ -188,10 +179,6 @@ pub struct XlogRing {
     cycle: u32,
     uuid: [u8; 16],
     checkpoint_lsn: u64,
-    /// When mounted on a clean native XFS v5 log (`0xFEED_BABE`), remember its
-    /// initial 1024-byte clean unmount record (header + payload sector) so
-    /// `checkpoint_clean` restores a valid clean log that `xfs_repair -n` exits `0` on.
-    native_clean_head: Option<[u8; 1024]>,
     fence: XlogLsnFence,
 }
 
@@ -211,7 +198,6 @@ impl XlogRing {
             cycle: 1,
             uuid,
             checkpoint_lsn: 0,
-            native_clean_head: None,
             fence: XlogLsnFence::new(0),
         })
     }
@@ -288,30 +274,13 @@ impl XlogRing {
     /// Returns [`XfsError`] if persisting or flushing fails.
     pub fn checkpoint_clean<D: XfsBlockDevice>(&mut self, dev: &mut D) -> Result<u64, XfsError> {
         let frozen = self.fence.begin_checkpoint();
-        // Persist dirty metadata before clearing the log ring (WAL invariant).
-        let flush_res = dev.flush();
-        let res = match flush_res {
-            Ok(()) => {
-                self.checkpoint_lsn = frozen;
-                if let Some(clean_hdr) = self.native_clean_head {
-                    // Only rewrite sectors we touched; keep the native XFS clean unmount record intact.
-                    if self.write_off > 0 {
-                        let zero = alloc::vec![0u8; 512];
-                        let mut off = 1024u64;
-                        while off < self.write_off {
-                            dev.write_bytes(self.base_byte + off, &zero)?;
-                            off += 512;
-                        }
-                        dev.write_bytes(self.base_byte, &clean_hdr)?;
-                    }
-                    self.write_off = 0;
-                } else {
-                    self.zero_clean(dev)?;
-                }
-                dev.flush()
-            }
-            Err(e) => Err(e),
-        };
+        let res = dev
+            .flush()
+            .and_then(|()| self.zero_clean(dev))
+            .and_then(|()| dev.flush());
+        if res.is_ok() {
+            self.checkpoint_lsn = frozen;
+        }
         self.fence.end_checkpoint();
         res.map(|()| frozen)
     }
@@ -333,20 +302,6 @@ impl XlogRing {
             let magic = read_be_u32(&hdr, 0);
             if magic == 0 {
                 break;
-            }
-            if magic == XLOG_NATIVE_HEADER_MAGIC {
-                let mut nuuid = [0u8; 16];
-                nuuid.copy_from_slice(&hdr[304..320]);
-                if nuuid == self.uuid {
-                    // Preserve clean native XFS v5 log unmount record written by mkfs.xfs / Linux XFS.
-                    if off == 0 && self.len_bytes >= 1024 {
-                        let mut saved = [0u8; 1024];
-                        dev.read_bytes(self.base_byte, &mut saved)?;
-                        self.native_clean_head = Some(saved);
-                    }
-                    break;
-                }
-                return Err(XfsError::InvalidLogRecord);
             }
             if magic != XLOG_HEADER_MAGIC_NUM {
                 return Err(XfsError::InvalidLogRecord);

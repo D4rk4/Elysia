@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# On an isolated Linux test host with loop mount privileges, run
+# ELYSIA_XFS_LINUX_TEST=1 bash tests/linux_recovery.sh
+# No device paths are accepted. All mounts use fresh, private regular files.
+set -euo pipefail
+
+skip() {
+    echo "SKIP linux_recovery: $*" >&2
+    exit 77
+}
+
+[[ ${ELYSIA_XFS_LINUX_TEST:-0} == 1 ]] || skip "set ELYSIA_XFS_LINUX_TEST=1 to opt in"
+[[ $(uname -s) == Linux ]] || skip "requires Linux"
+(( EUID == 0 )) || skip "requires root with loop mount permissions"
+(( $# == 0 )) || { echo "No arguments accepted" >&2; exit 2; }
+for tool in cargo mkfs.xfs xfs_repair python3 mount mountpoint umount truncate mktemp cp cmp; do
+    command -v "$tool" >/dev/null || skip "missing $tool"
+done
+
+cd "$(dirname "$0")/.."
+umask 077
+work=$(mktemp -d /tmp/elysia-xfs.XXXXXXXX)
+mnt=$work/mnt
+source_img=$work/live.img
+snapshot=$work/dirty.img
+oracle=$work/linux.img
+cleanup() {
+    if mountpoint -q "$mnt"; then
+        umount "$mnt" || { echo "Unmount failed, retained $work" >&2; exit 1; }
+    fi
+    rm -f -- "$source_img" "$snapshot" "$oracle" "$work/result"
+    rmdir "$mnt" "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$mnt"
+
+check_image() {
+    cargo run --offline --quiet --example check_recovery -- "$1" "$2" > "$work/result"
+}
+mount_image() {
+    mount -t xfs -o "loop,nodev,nosuid,noexec,noatime,$2" "$1" "$mnt"
+}
+
+truncate -s 512M "$source_img"
+geometry=(-b size=4096 -s size=512 -d agcount=2 -l size=64m)
+meta=crc=1,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0
+inode=sparse=0
+# Newer mkfs versions enable additional features. Probe the switches before
+# using them so older versions can still produce this small v5 fixture.
+if mkfs.xfs -N -i nrext64=0 "$source_img" >/dev/null 2>&1; then
+    inode+=,nrext64=0
+fi
+if mkfs.xfs -N -i exchange=0 "$source_img" >/dev/null 2>&1; then
+    inode+=,exchange=0
+fi
+if mkfs.xfs -N -m metadir=0 "$source_img" >/dev/null 2>&1; then
+    meta+=,metadir=0
+fi
+if mkfs.xfs -N -n parent=0 "$source_img" >/dev/null 2>&1; then
+    geometry+=(-n parent=0)
+fi
+mkfs.xfs -q "${geometry[@]}" -m "$meta" -i "$inode" "$source_img"
+mount_image "$source_img" rw || skip "cannot loop mount XFS"
+printf 'elysia-xfs-recovery\n' > "$mnt/before"
+umount "$mnt"
+check_image "$source_img" clean
+cp --sparse=always "$source_img" "$snapshot"
+
+# Preserve the clean home blocks and copy only the internal log after the
+# directory fsync. This models a committed rename before inode writeback,
+# even if Linux has already checkpointed the live inode by the time we read.
+mount_image "$source_img" rw
+python3 - "$mnt" "$source_img" "$snapshot" <<'PY'
+import os
+import struct
+import sys
+
+mount, live, image = sys.argv[1:]
+with open(live, "rb") as src, open(image, "r+b") as dst:
+    sb = src.read(512)
+    block_size, = struct.unpack_from(">I", sb, 4)
+    log_start, = struct.unpack_from(">Q", sb, 48)
+    ag_blocks, = struct.unpack_from(">I", sb, 84)
+    log_blocks, = struct.unpack_from(">I", sb, 96)
+    # XFS block numbers encode the AG number above sb_agblklog bits.
+    ag, index = divmod(log_start, 1 << sb[124])
+    start = (ag * ag_blocks + index) * block_size
+    length = log_blocks * block_size
+    if not (start > 0 and length == 64 << 20 and start + length <= os.stat(image).st_size):
+        raise RuntimeError("unexpected XFS log geometry")
+    directory = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.rename("before", "after", src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        src.seek(start)
+        log = src.read(length)
+    finally:
+        os.close(directory)
+    if len(log) != length:
+        raise RuntimeError("short read of XFS log")
+    dst.seek(start)
+    dst.write(log)
+PY
+umount "$mnt"
+
+# A stale name without replay and a new name with replay are both required.
+# Keep the clone byte-identical until the read-only reader has finished.
+cp --sparse=always "$snapshot" "$oracle"
+mount_image "$oracle" ro,norecovery
+[[ -f $mnt/before && ! -e $mnt/after ]]
+cmp "$mnt/before" "$work/result"
+umount "$mnt"
+check_image "$snapshot" dirty
+cmp "$snapshot" "$oracle"
+mount_image "$oracle" rw
+[[ -f $mnt/after && ! -e $mnt/before ]]
+cmp "$mnt/after" "$work/result"
+umount "$mnt"
+echo "PASS linux_recovery: Elysia and Linux recovered the same rename and file contents"
+
+
+# Reverse direction: the writer stops just after the commit barrier. Only
+# Linux may checkpoint this copy. A stale empty root must become nonempty.
+mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
+cargo run --offline --quiet --example populate_image -- "$oracle"
+mount_image "$oracle" ro,norecovery
+[[ ! -e $mnt/after ]]
+umount "$mnt"
+mount_image "$oracle" rw
+cmp "$mnt/after" "$work/result"
+umount "$mnt"
+xfs_repair -n "$oracle"
+echo "PASS linux_recovery: Linux replayed the Elysia buffer transaction"

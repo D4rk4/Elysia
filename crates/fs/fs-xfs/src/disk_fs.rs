@@ -1,4 +1,4 @@
-//! Full on-disk multi-AG read/write XFS v5 filesystem over [`XfsBlockDevice`].
+//! XFS v5 views over [`XfsBlockDevice`]. Native recovery is read-only.
 //!
 //! Persists every superblock (primary + backups), AG header (`AGF`/`AGI`/`AGFL`),
 //! CRC32C-verified B+tree (`bnobt`, `cntbt`, `inobt`, `finobt`, `bmbt`), `dir2`/`dir3`
@@ -12,18 +12,17 @@ use crate::block_dev::XfsBlockDevice;
 use crate::btree::{
     AllocRec, InobtRec, NULLAGBLOCK, XFS_ABTB_CRC_MAGIC, XFS_ABTC_CRC_MAGIC, XFS_FIBT_CRC_MAGIC,
     XFS_IBT_CRC_MAGIC, alloc_recs_valid_bnobt, decode_alloc_btree_leaf, decode_alloc_btree_ptrs,
-    decode_bmbt_leaf, decode_inobt_leaf, decode_inobt_ptrs, encode_alloc_btree_leaf,
-    encode_bmbt_leaf, encode_inobt_leaf, to_cntbt_order,
+    decode_inobt_leaf, decode_inobt_ptrs, encode_alloc_btree_leaf, encode_bmbt_leaf,
+    encode_inobt_leaf, to_cntbt_order,
 };
 use crate::crc32c::{xfs_check_crc, xfs_write_crc};
 use crate::dir::{DirEntry, FileType, validate_name};
-use crate::dir2::{
-    XFS_DIR2_SF_MAX_BYTES, decode_dir3_block, decode_sf_dir, encode_dir3_block, encode_sf_dir,
-};
+use crate::dir2::{XFS_DIR2_SF_MAX_BYTES, decode_sf_dir, encode_dir3_block, encode_sf_dir};
 use crate::extent::{Extent, ExtentState, FreeExtentTree, has_any_overlap};
 use crate::inode::{
     XFS_DINODE_CRC_OFFSET, XFS_DINODE_MAGIC, XFS_DINODE_SIZE_V3, XFS_DINODE_VERSION_3,
 };
+use crate::recovery::View;
 use crate::sb::{
     Superblock, XFS_SB_CRC_OFFSET, XFS_SB_MAGIC, XFS_SB_SECTOR_SIZE, XFS_SB_VERSION_5,
     XFS_SB_VERSION_NUMBITS, read_be_u16, read_be_u32, read_be_u64,
@@ -46,7 +45,7 @@ pub const XFS_SB_FEAT_INCOMPAT_SPINODES: u32 = 1 << 1;
 pub const XFS_SB_FEAT_INCOMPAT_META_UUID: u32 = 1 << 2;
 /// XFS v5 `sb_features_incompat`: 64-bit timestamps.
 pub const XFS_SB_FEAT_INCOMPAT_BIGTIME: u32 = 1 << 3;
-/// XFS v5 `sb_features_incompat`: inode btree counters.
+/// XFS v5 `sb_features_incompat`: requires offline repair.
 pub const XFS_SB_FEAT_INCOMPAT_NEEDSREPAIR: u32 = 1 << 4;
 /// XFS v5 `sb_features_incompat`: 64-bit extent counters.
 pub const XFS_SB_FEAT_INCOMPAT_NREXT64: u32 = 1 << 5;
@@ -164,6 +163,10 @@ impl RawDinode {
         match self.mode & 0o170_000 {
             0o040_000 => FileType::Directory,
             0o120_000 => FileType::Symlink,
+            0o010_000 => FileType::Fifo,
+            0o020_000 => FileType::Character,
+            0o060_000 => FileType::Block,
+            0o140_000 => FileType::Socket,
             _ => FileType::Regular,
         }
     }
@@ -259,6 +262,13 @@ impl RawDinode {
         } else {
             buf[DINODE_V3_DFORK_OFF + d_len..].to_vec()
         };
+        let timestamp = |off| {
+            if read_be_u64(buf, 120) & (1 << 3) != 0 {
+                (read_be_u64(buf, off) / 1_000_000_000) as i64 - (1i64 << 31)
+            } else {
+                i64::from(read_be_u32(buf, off) as i32)
+            }
+        };
         Ok(Self {
             ino,
             mode: read_be_u16(buf, 2),
@@ -268,12 +278,16 @@ impl RawDinode {
             nlink: read_be_u32(buf, 16),
             size: read_be_u64(buf, 56),
             nblocks: read_be_u64(buf, 64),
-            nextents: read_be_u32(buf, 76),
+            nextents: if read_be_u64(buf, 120) & (1 << 4) != 0 {
+                u32::try_from(read_be_u64(buf, 24)).map_err(|_| XfsError::Overflow)?
+            } else {
+                read_be_u32(buf, 76)
+            },
             forkoff,
             aformat: buf[83],
-            atime_sec: i64::from(read_be_u32(buf, 32) as i32),
-            mtime_sec: i64::from(read_be_u32(buf, 40) as i32),
-            ctime_sec: i64::from(read_be_u32(buf, 48) as i32),
+            atime_sec: timestamp(32),
+            mtime_sec: timestamp(40),
+            ctime_sec: timestamp(48),
             dfork,
             afork,
         })
@@ -282,7 +296,7 @@ impl RawDinode {
 
 /// Full on-disk multi-AG read/write XFS v5 filesystem backed by `D: XfsBlockDevice`.
 pub struct DiskXfs<D: XfsBlockDevice> {
-    dev: D,
+    dev: View<D>,
     sb: Superblock,
     sb_raw: [u8; XFS_SB_SECTOR_SIZE],
     meta_uuid: [u8; 16],
@@ -300,6 +314,71 @@ pub struct DiskXfs<D: XfsBlockDevice> {
     dirty: bool,
 }
 
+/// Restricted builder for a fresh classic XFS image. It cannot reach the
+/// backing device or mutate the pre-existing metadata inodes.
+pub struct ImageBuilder<'a, D: XfsBlockDevice> {
+    fs: &'a mut DiskXfs<D>,
+    created: alloc::collections::BTreeSet<u64>,
+    failed: bool,
+}
+
+impl<D: XfsBlockDevice> ImageBuilder<'_, D> {
+    /// Geometry of the fresh image, including its root inode.
+    pub fn superblock(&self) -> &Superblock {
+        self.fs.superblock()
+    }
+
+    fn run<T>(
+        &mut self,
+        ino: u64,
+        allow_root: bool,
+        f: impl FnOnce(&mut DiskXfs<D>) -> Result<T, XfsError>,
+    ) -> Result<T, XfsError> {
+        if self.failed
+            || !(self.created.contains(&ino) || (allow_root && ino == self.fs.sb.rootino))
+        {
+            self.failed = true;
+            return Err(XfsError::InvalidGeometry);
+        }
+        let result = f(self.fs);
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Create a regular file. Any failure aborts the whole batch.
+    pub fn create(&mut self, parent: u64, name: &str, mode: u16) -> Result<u64, XfsError> {
+        let ino = self.run(parent, true, |fs| fs.create(parent, name, mode))?;
+        self.created.insert(ino);
+        Ok(ino)
+    }
+
+    /// Create a shortform directory. Any failure aborts the whole batch.
+    pub fn mkdir(&mut self, parent: u64, name: &str, mode: u16) -> Result<u64, XfsError> {
+        let ino = self.run(parent, true, |fs| fs.mkdir(parent, name, mode))?;
+        self.created.insert(ino);
+        Ok(ino)
+    }
+
+    /// Write file data. Only files created in this batch may be changed.
+    pub fn write(&mut self, ino: u64, offset: u64, bytes: &[u8]) -> Result<usize, XfsError> {
+        self.run(ino, false, |fs| fs.write(ino, offset, bytes))
+    }
+
+    /// Set a shortform extended attribute on a newly created inode.
+    pub fn setxattr(
+        &mut self,
+        ino: u64,
+        name: &str,
+        value: &[u8],
+        create: bool,
+        replace: bool,
+    ) -> Result<(), XfsError> {
+        self.run(ino, false, |fs| {
+            fs.setxattr(ino, name, value, create, replace)
+        })
+    }
+}
+
 impl<D: XfsBlockDevice> DiskXfs<D> {
     /// Formats a fresh, `xfs_repair -n`-compatible multi-AG XFS v5 filesystem onto `dev`.
     ///
@@ -313,6 +392,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         agblocks: u32,
         logblocks: u32,
     ) -> Result<Self, XfsError> {
+        if sectsize != 512 {
+            return Err(XfsError::UnsupportedVersion);
+        }
         let mut sb = Superblock::new(blocksize, sectsize, agcount, agblocks)?;
         let bs = u64::from(blocksize);
         let total_bytes = sb.dblocks.checked_mul(bs).ok_or(XfsError::Overflow)?;
@@ -441,7 +523,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         };
 
         let mut fs = Self {
-            dev,
+            dev: View::private(dev),
             sb,
             sb_raw: [0u8; XFS_SB_SECTOR_SIZE],
             meta_uuid: sb.uuid,
@@ -494,7 +576,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     /// Mounts an existing XFS v5 filesystem from `dev`, verifying SB + every AG header
-    /// and B+tree CRC32C, and replaying any un-checkpointed internal journal records.
+    /// and B+tree CRC32C. Native Linux journals are replayed in memory and
+    /// always mounted read-only. Only clean Elysia images allow private frames.
     ///
     /// Images with `rmapbt` or `reflink` enabled are mounted cleanly in read-only mode
     /// so unsupported reverse-map / refcount trees can never be corrupted.
@@ -504,15 +587,26 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     pub fn mount(dev: D) -> Result<Self, XfsError> {
         let mut sb_buf = [0u8; XFS_SB_SECTOR_SIZE];
         dev.read_bytes(0, &mut sb_buf)?;
-        let mut sb = decode_sb_strict(&sb_buf)?;
+        let original = decode_sb_strict(&dev, 0, &sb_buf)?;
+        let dev = View::open(dev, original, &sb_buf)?;
+        let raw = sb_buf;
+        dev.read_bytes(0, &mut sb_buf)?;
+        // A replayed growfs or log relocation needs geometry revalidation
+        // before any further I/O. Refuse changes to the mapping for now.
+        if raw[..56] != sb_buf[..56]
+            || raw[84..100] != sb_buf[84..100]
+            || raw[102..108] != sb_buf[102..108]
+            || raw[120..125] != sb_buf[120..125]
+            || raw[248..264] != sb_buf[248..264]
+        {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        let sb = decode_sb_strict(&dev, 0, &sb_buf)?;
         let logstart = read_be_u64(&sb_buf, 48);
         let agblklog = sb_buf[124];
         let inopblog = sb_buf[123];
         let inoalignmt = read_be_u32(&sb_buf, 180).max(1);
         let features2 = read_be_u32(&sb_buf, 200);
-        sb.features_compat = read_be_u32(&sb_buf, 208);
-        sb.features_ro_compat = read_be_u32(&sb_buf, 212);
-        sb.features_incompat = read_be_u32(&sb_buf, 216);
         let features_log_incompat = read_be_u32(&sb_buf, 220);
         let meta_uuid = if (sb.features_incompat & XFS_SB_FEAT_INCOMPAT_META_UUID) != 0 {
             let mut u = [0u8; 16];
@@ -526,89 +620,97 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if total_needed > dev.size_bytes() {
             return Err(XfsError::InvalidGeometry);
         }
+        // Exchange-range, parent pointers and metadata directories can be
+        // traversed on read-only views. The writer maintains none of these.
         let supported_incompat = XFS_SB_FEAT_INCOMPAT_FTYPE
             | XFS_SB_FEAT_INCOMPAT_SPINODES
             | XFS_SB_FEAT_INCOMPAT_META_UUID
             | XFS_SB_FEAT_INCOMPAT_BIGTIME
-            | XFS_SB_FEAT_INCOMPAT_NREXT64;
-        if (sb.features_incompat & !supported_incompat) != 0 {
+            | XFS_SB_FEAT_INCOMPAT_NREXT64
+            | if dev.native {
+                (1 << 6) | (1 << 7) | (1 << 8)
+            } else {
+                0
+            };
+        if sb.features_incompat & XFS_SB_FEAT_INCOMPAT_FTYPE == 0
+            || (sb.features_incompat & !supported_incompat) != 0
+        {
             return Err(XfsError::UnsupportedVersion);
         }
         let has_finobt = (sb.features_ro_compat & XFS_SB_FEAT_RO_COMPAT_FINOBT) != 0;
         let has_rmap_or_reflink = (sb.features_ro_compat
             & (XFS_SB_FEAT_RO_COMPAT_RMAPBT | XFS_SB_FEAT_RO_COMPAT_REFLINK))
             != 0;
-        let read_only = has_rmap_or_reflink || features_log_incompat != 0;
+        let read_only = dev.native || has_rmap_or_reflink || features_log_incompat != 0;
 
-        let mut ags = Vec::with_capacity(sb.agcount as usize);
+        let mut ags = Vec::new();
         for agno in 0..sb.agcount {
             let ag_base = u64::from(agno) * u64::from(sb.agblocks) * bs;
-            let mut agf_raw = [0u8; XFS_SB_SECTOR_SIZE];
-            let mut agi_raw = [0u8; XFS_SB_SECTOR_SIZE];
-            let mut agfl_raw = [0u8; XFS_SB_SECTOR_SIZE];
-            dev.read_bytes(ag_base + 512, &mut agf_raw)?;
-            dev.read_bytes(ag_base + 1024, &mut agi_raw)?;
-            dev.read_bytes(ag_base + 1536, &mut agfl_raw)?;
-
-            if read_be_u32(&agf_raw, 0) != XFS_AGF_MAGIC
-                || !xfs_check_crc(&agf_raw, XFS_AGF_CRC_OFFSET)
+            let sector = usize::from(sb.sectsize);
+            let mut headers = alloc::vec![0;3*sector];
+            dev.read_bytes(ag_base + sector as u64, &mut headers)?;
+            let (agf_raw, rest) = headers.split_at(sector);
+            let (agi_raw, agfl_raw) = rest.split_at(sector);
+            if read_be_u32(agf_raw, 0) != XFS_AGF_MAGIC
+                || !xfs_check_crc(agf_raw, XFS_AGF_CRC_OFFSET)
             {
                 return Err(XfsError::BadCrc);
             }
-            if read_be_u32(&agi_raw, 0) != XFS_AGI_MAGIC
-                || !xfs_check_crc(&agi_raw, XFS_AGI_CRC_OFFSET)
+            if read_be_u32(agi_raw, 0) != XFS_AGI_MAGIC
+                || !xfs_check_crc(agi_raw, XFS_AGI_CRC_OFFSET)
             {
                 return Err(XfsError::BadCrc);
             }
-            if read_be_u32(&agfl_raw, 0) != XFS_AGFL_MAGIC
-                || !xfs_check_crc(&agfl_raw, XFS_AGFL_CRC_OFFSET)
+            if read_be_u32(agfl_raw, 0) != XFS_AGFL_MAGIC
+                || !xfs_check_crc(agfl_raw, XFS_AGFL_CRC_OFFSET)
             {
                 return Err(XfsError::BadCrc);
             }
-            let agf_seq = read_be_u32(&agf_raw, 8);
-            let agi_seq = read_be_u32(&agi_raw, 8);
-            let agfl_seq = read_be_u32(&agfl_raw, 4);
+            let agf_seq = read_be_u32(agf_raw, 8);
+            let agi_seq = read_be_u32(agi_raw, 8);
+            let agfl_seq = read_be_u32(agfl_raw, 4);
             if agf_seq != agno || agi_seq != agno || agfl_seq != agno {
                 return Err(XfsError::InvalidGeometry);
             }
-            let ag_len = read_be_u32(&agf_raw, 12);
-            let bnoroot = read_be_u32(&agf_raw, 16);
-            let cntroot = read_be_u32(&agf_raw, 20);
-            let bnolevel = read_be_u32(&agf_raw, 28);
-            let cntlevel = read_be_u32(&agf_raw, 32);
-            let flfirst = read_be_u32(&agf_raw, 40);
-            let fllast = read_be_u32(&agf_raw, 44);
-            let flcount = read_be_u32(&agf_raw, 48);
-            let freeblks_hdr = read_be_u32(&agf_raw, 52);
-            let btreeblks = read_be_u32(&agf_raw, 60);
+            let ag_len = read_be_u32(agf_raw, 12);
+            let bnoroot = read_be_u32(agf_raw, 16);
+            let cntroot = read_be_u32(agf_raw, 20);
+            let bnolevel = read_be_u32(agf_raw, 28);
+            let cntlevel = read_be_u32(agf_raw, 32);
+            let flfirst = read_be_u32(agf_raw, 40);
+            let fllast = read_be_u32(agf_raw, 44);
+            let flcount = read_be_u32(agf_raw, 48);
+            let freeblks_hdr = read_be_u32(agf_raw, 52);
+            let btreeblks = read_be_u32(agf_raw, 60);
 
-            let icount = read_be_u32(&agi_raw, 16);
-            let inobt_root = read_be_u32(&agi_raw, 20);
-            let inobt_level = read_be_u32(&agi_raw, 24);
-            let ifree = read_be_u32(&agi_raw, 28);
-            let newino = read_be_u32(&agi_raw, 32);
-            let dirino = read_be_u32(&agi_raw, 36);
+            let icount = read_be_u32(agi_raw, 16);
+            let inobt_root = read_be_u32(agi_raw, 20);
+            let inobt_level = read_be_u32(agi_raw, 24);
+            let ifree = read_be_u32(agi_raw, 28);
+            let newino = read_be_u32(agi_raw, 32);
+            let dirino = read_be_u32(agi_raw, 36);
             let finobt_root = if has_finobt {
-                read_be_u32(&agi_raw, 320)
+                read_be_u32(agi_raw, 328)
             } else {
                 0
             };
             let finobt_level = if has_finobt {
-                read_be_u32(&agi_raw, 324)
+                read_be_u32(agi_raw, 332)
             } else {
                 0
             };
 
-            // Parse active AGFL entries (sector offset 36..512).
-            let max_fl = (512 - 36) / 4;
+            // Parse active AGFL entries (sector offset 36..sectsize).
+            let max_fl = (sector - 36) / 4;
+            if flcount as usize > max_fl {
+                return Err(XfsError::InvalidGeometry);
+            }
             let mut fl_blocks = Vec::with_capacity(flcount as usize);
-            if flcount as usize <= max_fl {
-                for i in 0..flcount as usize {
-                    let idx = (flfirst as usize + i) % max_fl;
-                    let b = read_be_u32(&agfl_raw, 36 + idx * 4);
-                    if b != NULLAGBLOCK {
-                        fl_blocks.push(b);
-                    }
+            for i in 0..flcount as usize {
+                let idx = (flfirst as usize + i) % max_fl;
+                let b = read_be_u32(agfl_raw, 36 + idx * 4);
+                if b != NULLAGBLOCK {
+                    fl_blocks.push(b);
                 }
             }
 
@@ -672,7 +774,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let xlog = if sb.logblocks > 0 && !read_only {
             let log_byte = fsbno_to_byte(logstart, agblklog, sb.agblocks, bs)?;
             let mut ring = XlogRing::new(log_byte, u64::from(sb.logblocks) * bs, meta_uuid)?;
-            let _pending = ring.scan_pending(&dev)?;
+            if !ring.scan_pending(&dev)?.is_empty() {
+                return Err(XfsError::InvalidLogRecord);
+            }
             Some(ring)
         } else {
             None
@@ -697,21 +801,92 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         })
     }
 
+    /// Experimentally populate a **disposable, empty** classic mkfs.xfs image
+    /// in a single transaction. Requires exclusive access and a real flush
+    /// barrier. Only create new files/directories in the callback. Propagate
+    /// all errors from the builder to the caller.
+    /// No mutation is submitted until the callback and consistency checks pass.
+    ///
+    /// # Errors
+    /// Refuses dirty, previously used, or extended layouts. A failed I/O during
+    /// commit leaves an indeterminate outcome: reopen read-only for recovery.
+    pub fn populate_classic_image(
+        dev: D,
+        edit: impl FnOnce(&mut ImageBuilder<'_, D>) -> Result<(), XfsError>,
+    ) -> Result<D, XfsError> {
+        let mut fs = Self::mount(dev)?;
+        let sb = fs.sb;
+        if !fs.dev.native
+            || fs.replayed_sectors() != 0
+            || sb.blocksize != 4096
+            || sb.inodesize != 512
+            || sb.sectsize != 512
+            || sb.features_ro_compat != 0
+            || sb.features_incompat != XFS_SB_FEAT_INCOMPAT_FTYPE
+            || fs.features_log_incompat != 0
+            || fs.sb_raw[192] != 0
+            || read_be_u32(&fs.sb_raw, 196) > 1
+            || sb.agcount > 4
+            || fs
+                .ags
+                .iter()
+                .any(|ag| ag.bnolevel != 1 || ag.cntlevel != 1 || ag.inobt_level != 1)
+            || !fs.readdir(sb.rootino)?.is_empty()
+        {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        let base = fsbno_to_byte(fs.logstart, fs.agblklog, sb.agblocks, 4096)?;
+        let batch = crate::recovery::Batch::fresh(
+            fs.device(),
+            base,
+            u64::from(sb.logblocks) * 4096,
+            sb.uuid,
+        )?;
+        fs.dev.batch = Some(batch);
+        fs.read_only = false;
+        let mut builder = ImageBuilder {
+            fs: &mut fs,
+            created: alloc::collections::BTreeSet::new(),
+            failed: false,
+        };
+        edit(&mut builder)?;
+        if builder.failed {
+            return Err(XfsError::InvalidGeometry);
+        }
+        if !fs.dirty {
+            return Ok(fs.into_device());
+        }
+        for agno in 0..fs.ags.len() {
+            fs.persist_ag(agno)?;
+        }
+        fs.persist_superblocks()?;
+        fs.fsck_invariants()?;
+        let batch = fs.dev.batch.take().ok_or(XfsError::InvalidLogRecord)?;
+        batch.finish(&mut fs.dev.inner)?;
+        Ok(fs.into_device())
+    }
+
     /// Consumes the mounted filesystem and returns the underlying block device.
     #[must_use]
     pub fn into_device(self) -> D {
-        self.dev
+        self.dev.inner
     }
 
-    /// Borrows the underlying block device.
+    /// Number of 512-byte sectors held in the volatile replay overlay.
+    #[must_use]
+    pub fn replayed_sectors(&self) -> usize {
+        self.dev.replayed_sectors()
+    }
+
+    /// Borrows the raw device, without any in-memory recovery overlay.
     #[must_use]
     pub const fn device(&self) -> &D {
-        &self.dev
+        &self.dev.inner
     }
 
     /// Mutably borrows the underlying block device (e.g. to drain dirty-block trackers).
     pub const fn device_mut(&mut self) -> &mut D {
-        &mut self.dev
+        &mut self.dev.inner
     }
 
     /// Returns the filesystem superblock.
@@ -833,16 +1008,49 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         )
     }
 
-    /// Reads the inline symlink target of `ino`.
+    /// Reads the inline or remote symlink target of `ino`.
     ///
     /// # Errors
     /// Returns [`XfsError::InvalidFileType`] if `ino` is not a symlink.
     pub fn readlink(&self, ino: u64) -> Result<String, XfsError> {
         let di = self.read_inode(ino)?;
-        if di.ftype() != FileType::Symlink || di.format != 1 {
+        if di.ftype() != FileType::Symlink {
             return Err(XfsError::InvalidFileType);
         }
         let sz = usize::try_from(di.size).map_err(|_| XfsError::Overflow)?;
+        if sz == 0 || sz > 1024 {
+            return Err(XfsError::InvalidGeometry);
+        }
+        if di.format != 1 {
+            let mut bytes = Vec::with_capacity(sz);
+            let bs = u64::from(self.sb.blocksize);
+            for ext in self.load_data_extents(&di)? {
+                if ext.state != ExtentState::Normal || ext.block_count > 2 {
+                    return Err(XfsError::InvalidGeometry);
+                }
+                let off = fsbno_to_byte(ext.start_block, self.agblklog, self.sb.agblocks, bs)?;
+                let mut buf = alloc::vec![0;bs as usize*ext.block_count as usize];
+                self.dev.read_bytes(off, &mut buf)?;
+                let n = read_be_u32(&buf, 8) as usize;
+                if &buf[..4] != b"XSLM"
+                    || !xfs_check_crc(&buf, 12)
+                    || buf[16..32] != self.meta_uuid
+                    || read_be_u64(&buf, 32) != ino
+                    || read_be_u64(&buf, 40) != off / 512
+                    || read_be_u32(&buf, 4) as usize != bytes.len()
+                    || n == 0
+                    || n > buf.len() - 56
+                    || n > sz - bytes.len()
+                {
+                    return Err(XfsError::InvalidGeometry);
+                }
+                bytes.extend_from_slice(&buf[56..56 + n]);
+            }
+            if bytes.len() != sz {
+                return Err(XfsError::BufferTooShort);
+            }
+            return String::from_utf8(bytes).map_err(|_| XfsError::InvalidName);
+        }
         if sz > di.dfork.len() {
             return Err(XfsError::BufferTooShort);
         }
@@ -880,6 +1088,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 (1u8, t.len() as u64, t.to_vec())
             }
             FileType::Regular => (2u8, 0u64, Vec::new()),
+            _ => return Err(XfsError::InvalidFileType),
         };
         let child = RawDinode {
             ino: new_ino,
@@ -983,7 +1192,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     let mut buf = alloc::vec![0u8; bs as usize];
                     buf[inner..inner + chunk].copy_from_slice(&payload[written..written + chunk]);
                     let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                    self.dev.write_bytes(byte_off, &buf)?;
+                    self.dev.write_data(byte_off, &buf)?;
                     mark_lblk_written(&mut exts, lblk)?;
                     written += chunk;
                     continue;
@@ -994,7 +1203,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     let mut buf = alloc::vec![0u8; bs as usize];
                     buf[inner..inner + chunk].copy_from_slice(&payload[written..written + chunk]);
                     let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                    self.dev.write_bytes(byte_off, &buf)?;
+                    self.dev.write_data(byte_off, &buf)?;
                     insert_or_merge_extent(
                         &mut exts,
                         Extent {
@@ -1011,7 +1220,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             };
             let byte_off = fsbno_to_byte(fsbno, self.agblklog, self.sb.agblocks, bs)?;
             self.dev
-                .write_bytes(byte_off + inner as u64, &payload[written..written + chunk])?;
+                .write_data(byte_off + inner as u64, &payload[written..written + chunk])?;
             written += chunk;
         }
 
@@ -1140,7 +1349,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             if let Some((phys, false)) = find_extent_for_lblk(&exts, lblk) {
                 let z = alloc::vec![0u8; zero_len];
                 let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                self.dev.write_bytes(byte_off + head_inner as u64, &z)?;
+                self.dev.write_data(byte_off + head_inner as u64, &z)?;
             }
         }
         // Zero partial tail block if unaligned and distinct from head.
@@ -1150,7 +1359,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             if let Some((phys, false)) = find_extent_for_lblk(&exts, lblk) {
                 let z = alloc::vec![0u8; tail_inner];
                 let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                self.dev.write_bytes(byte_off, &z)?;
+                self.dev.write_data(byte_off, &z)?;
             }
         }
 
@@ -1198,7 +1407,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 if let Some((phys, false)) = find_extent_for_lblk(&kept, last_lblk) {
                     let z = alloc::vec![0u8; bs as usize - rem];
                     let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                    self.dev.write_bytes(byte_off + rem as u64, &z)?;
+                    self.dev.write_data(byte_off + rem as u64, &z)?;
                 }
             }
             di.nblocks = di.nblocks.saturating_sub(freed);
@@ -1581,7 +1790,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             let ag_base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * bs;
             let mut sb_raw = [0u8; XFS_SB_SECTOR_SIZE];
             self.dev.read_bytes(ag_base, &mut sb_raw)?;
-            let parsed_sb = decode_sb_strict(&sb_raw)?;
+            let parsed_sb = decode_sb_strict(&self.dev, ag_base, &sb_raw)?;
             if parsed_sb.dblocks != self.sb.dblocks || parsed_sb.agcount != self.sb.agcount {
                 return Err(XfsError::InvalidGeometry);
             }
@@ -1761,6 +1970,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 }
             }
         }
+        // Extending a Linux inode chunk requires an ICREATE item.
+        if self.dev.batch.is_some() {
+            return Err(XfsError::NoSpace);
+        }
         // Allocate a fresh 64-inode chunk from preferred_ag (or any AG with space).
         let inopblock = self.sb.blocksize / u32::from(self.sb.inodesize);
         let chunk_blks = u64::from(INODE_CHUNK_SIZE / inopblock);
@@ -1833,34 +2046,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 }
                 Ok(out)
             }
-            3 => {
-                // Single-level B+tree root (`xfs_bmdr_block_t`): level(2), numrecs(2), keys + ptrs.
-                if di.dfork.len() < 4 {
-                    return Err(XfsError::BufferTooShort);
-                }
-                let level = read_be_u16(&di.dfork, 0);
-                let numrecs = read_be_u16(&di.dfork, 2) as usize;
-                if level != 1 {
-                    return Err(XfsError::UnsupportedVersion);
-                }
-                let usable = di.dfork.len() - 4;
-                let maxrecs = usable / 16; // 8-byte key + 8-byte ptr
-                if numrecs > maxrecs {
-                    return Err(XfsError::InvalidGeometry);
-                }
-                let ptrs_off = 4 + maxrecs * 8;
-                let bs = u64::from(self.sb.blocksize);
-                let mut out = Vec::new();
-                let mut blk_buf = alloc::vec![0u8; bs as usize];
-                for i in 0..numrecs {
-                    let fsbno = read_be_u64(&di.dfork, ptrs_off + i * 8);
-                    let byte_off = fsbno_to_byte(fsbno, self.agblklog, self.sb.agblocks, bs)?;
-                    self.dev.read_bytes(byte_off, &mut blk_buf)?;
-                    let exts = decode_bmbt_leaf(&blk_buf, di.ino, &self.meta_uuid)?;
-                    out.extend(exts);
-                }
-                Ok(out)
-            }
+            3 => crate::btree::read_bmbt(
+                &self.dev,
+                &self.sb,
+                self.agblklog,
+                &di.dfork,
+                di.ino,
+                &self.meta_uuid,
+                di.nextents,
+            ),
             1 => Ok(Vec::new()),
             _ => Err(XfsError::UnsupportedVersion),
         }
@@ -1878,6 +2072,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 di.dfork.extend_from_slice(&e.encode()?);
             }
             return Ok(());
+        }
+        if self.dev.batch.is_some() {
+            return Err(XfsError::NoSpace);
         }
         // Promote to level-1 `bmbt` (`BMA3`) leaf block(s).
         let bs = self.sb.blocksize as usize;
@@ -1914,27 +2111,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             let (p, entries) = decode_sf_dir(&di.dfork)?;
             return Ok((Some(p), entries));
         }
-        let bs = u64::from(self.sb.blocksize);
         let exts = self.load_data_extents(di)?;
-        let mut parent = None;
-        let mut out = Vec::new();
-        let mut blk = alloc::vec![0u8; bs as usize];
-        for ext in exts {
-            if ext.state == ExtentState::Unwritten {
-                continue;
-            }
-            for b in 0..u64::from(ext.block_count) {
-                let fsbno = ext.start_block + b;
-                let byte_off = fsbno_to_byte(fsbno, self.agblklog, self.sb.agblocks, bs)?;
-                self.dev.read_bytes(byte_off, &mut blk)?;
-                let (p, entries) = decode_dir3_block(&blk, di.ino, &self.meta_uuid)?;
-                if p.is_some() {
-                    parent = p;
-                }
-                out.extend(entries);
-            }
-        }
-        Ok((parent, out))
+        crate::dir2::read_dir_blocks(
+            &self.dev,
+            &self.sb,
+            self.sb_raw[192],
+            &exts,
+            di.ino,
+            &self.meta_uuid,
+        )
     }
 
     fn write_dir_entries(
@@ -1950,6 +2135,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             di.size = sf.len() as u64;
             di.dfork = sf;
             return Ok(());
+        }
+        if self.dev.batch.is_some() {
+            return Err(XfsError::NoSpace);
         }
         // Promote or update single-block `XDB3` directory.
         let bs = u64::from(self.sb.blocksize);
@@ -2087,8 +2275,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         agi[296..312].copy_from_slice(&self.meta_uuid);
         if self.has_finobt {
-            agi[320..324].copy_from_slice(&ag.finobt_root.to_be_bytes());
-            agi[324..328].copy_from_slice(&ag.finobt_level.to_be_bytes());
+            agi[328..332].copy_from_slice(&ag.finobt_root.to_be_bytes());
+            agi[332..336].copy_from_slice(&ag.finobt_level.to_be_bytes());
         }
         xfs_write_crc(&mut agi, XFS_AGI_CRC_OFFSET);
 
@@ -2165,7 +2353,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 }
 
-fn decode_sb_strict(buf: &[u8]) -> Result<Superblock, XfsError> {
+fn decode_sb_strict(
+    dev: &impl XfsBlockDevice,
+    off: u64,
+    buf: &[u8],
+) -> Result<Superblock, XfsError> {
     if buf.len() < XFS_SB_SECTOR_SIZE {
         return Err(XfsError::BufferTooShort);
     }
@@ -2176,13 +2368,25 @@ fn decode_sb_strict(buf: &[u8]) -> Result<Superblock, XfsError> {
     if (versionnum & XFS_SB_VERSION_NUMBITS) != XFS_SB_VERSION_5 {
         return Err(XfsError::UnsupportedVersion);
     }
-    if !xfs_check_crc(&buf[..XFS_SB_SECTOR_SIZE], XFS_SB_CRC_OFFSET) {
-        return Err(XfsError::BadCrc);
+    let sector = usize::from(read_be_u16(buf, 102));
+    if sector > XFS_SB_SECTOR_SIZE {
+        if !sector.is_power_of_two() || sector > read_be_u32(buf, 4) as usize {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let mut full = alloc::vec![0;sector];
+        full[..512].copy_from_slice(&buf[..512]);
+        dev.read_bytes(off + 512, &mut full[512..])?;
+        return Superblock::decode(&full);
     }
     Superblock::decode(buf)
 }
 
-fn fsbno_to_byte(fsbno: u64, agblklog: u8, agblocks: u32, blocksize: u64) -> Result<u64, XfsError> {
+pub(crate) fn fsbno_to_byte(
+    fsbno: u64,
+    agblklog: u8,
+    agblocks: u32,
+    blocksize: u64,
+) -> Result<u64, XfsError> {
     let agno = fsbno >> agblklog;
     let agblk = fsbno & ((1u64 << agblklog) - 1);
     if agblk >= u64::from(agblocks) {
@@ -2598,16 +2802,15 @@ mod tests {
 
         {
             let dev = FileBlockDevice::open(&path).unwrap();
-            let mut fs = DiskXfs::mount(dev).unwrap();
-            assert!(!fs.is_read_only());
-            let root = fs.superblock().rootino;
-            let dir = fs.mkdir(root, "elysia_dir", 0o755).unwrap();
-            let f = fs.create(dir, "hello.txt", 0o644).unwrap();
-            fs.write(f, 0, b"rw-xfs-v5-interop").unwrap();
-            fs.setxattr(f, "user.origin", b"elysia", true, false)
-                .unwrap();
-            fs.fsync().unwrap();
-            fs.fsck_invariants().unwrap();
+            DiskXfs::populate_classic_image(dev, |fs| {
+                let root = fs.superblock().rootino;
+                let dir = fs.mkdir(root, "elysia_dir", 0o755)?;
+                let f = fs.create(dir, "hello.txt", 0o644)?;
+                fs.write(f, 0, b"rw-xfs-v5-interop")?;
+                fs.setxattr(f, "user.origin", b"elysia", true, false)?;
+                Ok(())
+            })
+            .unwrap();
         }
         // Remount with DiskXfs to verify on-disk persistence.
         {

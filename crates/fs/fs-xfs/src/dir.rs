@@ -13,6 +13,14 @@ pub enum FileType {
     Regular = 1,
     /// Directory (`XFS_DIR3_FT_DIR = 2`).
     Directory = 2,
+    /// Character device.
+    Character = 3,
+    /// Block device.
+    Block = 4,
+    /// Named pipe.
+    Fifo = 5,
+    /// Unix domain socket.
+    Socket = 6,
     /// Symbolic link (`XFS_DIR3_FT_SYMLINK = 7`).
     Symlink = 7,
 }

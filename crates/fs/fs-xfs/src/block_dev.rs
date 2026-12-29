@@ -126,9 +126,24 @@ impl FileBlockDevice {
     /// # Errors
     /// Returns [`XfsError::InvalidGeometry`] if the file cannot be opened or queried.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, XfsError> {
+        Self::open_with_access(path, true)
+    }
+
+    /// Opens an existing image with no OS write permission.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or queried.
+    pub fn open_read_only(path: impl AsRef<std::path::Path>) -> Result<Self, XfsError> {
+        Self::open_with_access(path, false)
+    }
+
+    fn open_with_access(
+        path: impl AsRef<std::path::Path>,
+        writable: bool,
+    ) -> Result<Self, XfsError> {
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
+            .write(writable)
             .open(path)
             .map_err(|_| XfsError::InvalidGeometry)?;
         let len = file

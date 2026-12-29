@@ -1,4 +1,4 @@
-//! Pure-safe, `#![no_std]`-compatible read/write XFS v5 filesystem for Elysia.
+//! XFS v5 with read-only Linux log replay and experimental image creation.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -17,6 +17,7 @@ pub mod extent;
 pub mod fs;
 pub mod inode;
 pub mod log;
+mod recovery;
 pub mod sb;
 pub mod xattr;
 pub mod xlog;

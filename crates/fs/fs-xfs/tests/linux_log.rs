@@ -1,0 +1,274 @@
+//! Synthetic little-endian Linux XLOG v2 records on a memory-backed XFS v5 image.
+use fs_xfs::{XfsError, block_dev::MemBlockDevice, crc32c::crc32c, disk_fs::DiskXfs};
+
+const LOG: usize = (128 + 4) * 4096;
+const LSN: u64 = 1 << 32;
+
+fn image() -> Vec<u8> {
+    DiskXfs::format(MemBlockDevice::new(4096 * 256), 4096, 512, 2, 128, 32)
+        .unwrap()
+        .into_device()
+        .into_inner()
+}
+
+fn op(body: &mut Vec<u8>, flags: u8, payload: &[u8]) {
+    body.extend_from_slice(&7u32.to_be_bytes());
+    body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    body.extend_from_slice(&[if flags == 32 { 0xaa } else { 0x69 }, flags, 0, 0]);
+    body.extend_from_slice(payload);
+}
+
+// Independent encoder: one 512-byte header followed by cycle-stamped sectors.
+// The expected CRC is over the actual 328-byte header plus the packed payload.
+fn record(img: &mut [u8], blk: usize, tail: usize, count: u32, mut body: Vec<u8>) {
+    body.resize(body.len().next_multiple_of(512), 0);
+    let mut h = [0u8; 512];
+    h[..4].copy_from_slice(&0xfeed_babeu32.to_be_bytes());
+    h[4..8].copy_from_slice(&1u32.to_be_bytes());
+    h[8..12].copy_from_slice(&2u32.to_be_bytes());
+    h[12..16].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    h[16..24].copy_from_slice(&(LSN + blk as u64).to_be_bytes());
+    h[24..32].copy_from_slice(&(LSN + tail as u64).to_be_bytes());
+    h[40..44].copy_from_slice(&count.to_be_bytes());
+    h[300..304].copy_from_slice(&1u32.to_be_bytes());
+    h[304..320].copy_from_slice(&img[32..48]);
+    h[320..324].copy_from_slice(&32768u32.to_be_bytes());
+    for (i, s) in body.chunks_exact_mut(512).enumerate() {
+        h[44 + 4 * i..48 + 4 * i].copy_from_slice(&s[..4]);
+        s[..4].copy_from_slice(&1u32.to_be_bytes());
+    }
+    let crc = crc32c(&[&h[..328], &body].concat());
+    h[32..36].copy_from_slice(&crc.to_le_bytes());
+    let p = LOG + blk * 512;
+    img[p..p + 512].copy_from_slice(&h);
+    img[p + 512..p + 512 + body.len()].copy_from_slice(&body);
+}
+
+fn unmount(img: &mut [u8]) {
+    let mut body = Vec::new();
+    op(&mut body, 32, &[0x6e, 0x55, 0, 0, 0, 0, 0, 0]);
+    record(img, 0, 0, 1, body);
+}
+
+fn txn(img: &mut [u8], commit: bool) {
+    // Change sb_icount via a 128-byte XFS_LI_BUF chunk, on a fresh fs
+    // where the home sector still holds the old committed value.
+    let mut body = Vec::new();
+    op(&mut body, 1, &[]);
+    let mut th = [0u8; 16];
+    th[..4].copy_from_slice(&0x5452414eu32.to_le_bytes());
+    th[12..16].copy_from_slice(&1u32.to_le_bytes());
+    op(&mut body, 0, &th);
+    let mut fmt = [0u8; 24];
+    fmt[..4].copy_from_slice(&[0x3c, 0x12, 2, 0]);
+    fmt[6] = 1;
+    fmt[16] = 1;
+    fmt[20] = 2;
+    op(&mut body, 0, &fmt);
+    let mut changed = img[128..256].to_vec();
+    changed[..8].copy_from_slice(&128u64.to_be_bytes());
+    op(&mut body, 0, &changed);
+    if commit {
+        op(&mut body, 2, &[]);
+    }
+    record(img, 2, 2, if commit { 5 } else { 4 }, body);
+}
+
+#[test]
+fn matching_uuid_alone_is_not_a_clean_unmount() {
+    let mut img = image();
+    unmount(&mut img);
+    img[LOG + 4..LOG + 44].fill(0);
+    assert!(DiskXfs::mount(MemBlockDevice::from_vec(img)).is_err());
+}
+
+#[test]
+fn native_log_cannot_be_overwritten_by_private_frames() {
+    let mut img = image();
+    unmount(&mut img);
+    let mut fs = DiskXfs::mount(MemBlockDevice::from_vec(img.clone())).unwrap();
+    assert!(fs.is_read_only());
+    assert_eq!(
+        fs.create(fs.superblock().rootino, "no", 0o600),
+        Err(XfsError::UnsupportedVersion)
+    );
+    fs.fsync().unwrap();
+    assert_eq!(fs.device().as_slice(), img);
+    assert_eq!(fs.device().flush_count(), 0);
+}
+
+#[test]
+fn replay_committed_only_before_decoding_metadata() {
+    for committed in [false, true] {
+        let mut img = image();
+        unmount(&mut img);
+        txn(&mut img, committed);
+        let fs = DiskXfs::mount(MemBlockDevice::from_vec(img.clone())).unwrap();
+        assert_eq!(fs.superblock().icount, if committed { 128 } else { 64 });
+        assert!(fs.is_read_only());
+        assert_eq!(fs.into_device().into_inner(), img);
+    }
+}
+
+fn populate<D: fs_xfs::block_dev::XfsBlockDevice>(dev: D) -> Result<D, XfsError> {
+    DiskXfs::populate_classic_image(dev, |fs| {
+        let root = fs.superblock().rootino;
+        let dir = fs.mkdir(root, "home", 0o755)?;
+        let f = fs.create(dir, "sample", 0o644)?;
+        fs.write(f, 0, b"XFSB is file data")?;
+        fs.setxattr(f, "user.name", b"example", true, false)?;
+        Ok(())
+    })
+}
+#[test]
+fn classic_population_remount_and_replay() {
+    let mut img = image();
+    unmount(&mut img);
+    let dev = populate(MemBlockDevice::from_vec(img)).unwrap();
+    let fs = DiskXfs::mount(dev).unwrap();
+    assert!(fs.is_read_only());
+    assert_eq!(fs.replayed_sectors(), 0);
+    let dir = fs.lookup(fs.superblock().rootino, "home").unwrap();
+    let f = fs.lookup(dir, "sample").unwrap();
+    assert_eq!(fs.read(f, 0, 20).unwrap(), b"XFSB is file data");
+    assert_eq!(fs.getxattr(f, "user.name").unwrap(), b"example");
+    fs.fsck_invariants().unwrap();
+}
+
+use fs_xfs::block_dev::XfsBlockDevice;
+
+struct Trace {
+    dev: MemBlockDevice,
+    writes: Vec<(u64, Vec<u8>)>,
+    barriers: Vec<usize>,
+}
+impl XfsBlockDevice for &mut Trace {
+    fn size_bytes(&self) -> u64 {
+        self.dev.size_bytes()
+    }
+    fn read_bytes(&self, off: u64, buf: &mut [u8]) -> Result<(), XfsError> {
+        self.dev.read_bytes(off, buf)
+    }
+    fn write_bytes(&mut self, off: u64, buf: &[u8]) -> Result<(), XfsError> {
+        self.dev.write_bytes(off, buf)?;
+        self.writes.push((off, buf.to_vec()));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), XfsError> {
+        self.barriers.push(self.writes.len());
+        Ok(())
+    }
+}
+
+fn trace() -> Trace {
+    let mut img = image();
+    unmount(&mut img);
+    Trace {
+        dev: MemBlockDevice::from_vec(img),
+        writes: Vec::new(),
+        barriers: Vec::new(),
+    }
+}
+fn verify_cut(img: Vec<u8>, committed: bool) {
+    let fs = DiskXfs::mount(MemBlockDevice::from_vec(img.clone())).unwrap();
+    let dir = fs.lookup(fs.superblock().rootino, "home");
+    if committed {
+        let f = fs.lookup(dir.unwrap(), "sample").unwrap();
+        assert_eq!(fs.read(f, 0, 20).unwrap(), b"XFSB is file data");
+        assert_eq!(fs.getxattr(f, "user.name").unwrap(), b"example");
+    } else {
+        assert_eq!(dir, Err(XfsError::NotFound));
+    }
+    fs.fsck_invariants().unwrap();
+    assert_eq!(fs.into_device().into_inner(), img);
+}
+#[test]
+fn crash_at_each_write_boundary_including_commit_and_unmount() {
+    let mut t = trace();
+    let mut img = t.dev.as_slice().to_vec();
+    populate(&mut t).unwrap();
+    let [data, log, commit, home, unmount]: [usize; 5] = t.barriers.try_into().unwrap();
+    assert!(data > 0 && data < log && log + 1 == commit && commit < home && home + 1 == unmount);
+    for (i, (off, bytes)) in t.writes.iter().enumerate() {
+        let p = *off as usize;
+        if (data..commit).contains(&i) || i == home {
+            assert_eq!(bytes[..4], 0xfeed_babeu32.to_be_bytes());
+            assert!(p >= LOG + 1024 && p + bytes.len() <= LOG + 32 * 4096);
+        } else {
+            assert!(p + bytes.len() <= LOG || p >= LOG + 32 * 4096);
+        }
+        verify_cut(img.clone(), i >= commit);
+        img[p..p + bytes.len()].copy_from_slice(bytes);
+    }
+    verify_cut(img, true);
+}
+#[test]
+fn abort_and_dirty_retry_submit_nothing() {
+    let mut t = trace();
+    assert!(
+        DiskXfs::populate_classic_image(&mut t, |fs| {
+            fs.create(fs.superblock().rootino, "discard", 0o600)?;
+            Err(XfsError::NoSpace)
+        })
+        .is_err()
+    );
+    assert!(t.writes.is_empty() && t.barriers.is_empty());
+    let mut img = t.dev.into_inner();
+    txn(&mut img, true);
+    t.dev = MemBlockDevice::from_vec(img);
+    assert!(populate(&mut t).is_err());
+    assert!(t.writes.is_empty() && t.barriers.is_empty());
+}
+#[test]
+fn pending_private_frames_must_not_disappear() {
+    let fs = DiskXfs::mount(MemBlockDevice::from_vec(image())).unwrap();
+    let mut dev = fs.into_device();
+    let mut ring = fs_xfs::xlog::XlogRing::new(
+        LOG as u64,
+        32 * 4096,
+        dev.as_slice()[32..48].try_into().unwrap(),
+    )
+    .unwrap();
+    ring.append_commit(&mut dev, 64, b"create").unwrap();
+    assert!(matches!(
+        DiskXfs::mount(dev),
+        Err(XfsError::InvalidLogRecord)
+    ));
+}
+
+#[test]
+fn erased_head_does_not_hide_a_later_commit() {
+    let mut img = image();
+    txn(&mut img, true);
+    assert!(matches!(
+        DiskXfs::mount(MemBlockDevice::from_vec(img)),
+        Err(XfsError::InvalidLogRecord)
+    ));
+}
+
+#[test]
+fn builder_error_cannot_be_silently_discarded() {
+    let mut t = trace();
+    let result = DiskXfs::populate_classic_image(&mut t, |fs| {
+        let root = fs.superblock().rootino;
+        fs.create(root, "entry", 0o644)?;
+        let _ = fs.create(root, "entry", 0o644);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(t.writes.is_empty() && t.barriers.is_empty());
+}
+
+#[test]
+fn torn_commit_does_not_publish_staged_metadata() {
+    let mut t = trace();
+    let mut img = t.dev.as_slice().to_vec();
+    populate(&mut t).unwrap();
+    let commit = t.barriers[2] - 1;
+    for (off, bytes) in &t.writes[..=commit] {
+        let p = *off as usize;
+        img[p..p + bytes.len()].copy_from_slice(bytes);
+    }
+    img[t.writes[commit].0 as usize + 512 + 31] ^= 1;
+    verify_cut(img, false);
+}
