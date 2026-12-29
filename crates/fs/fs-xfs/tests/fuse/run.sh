@@ -39,13 +39,20 @@ case "$1" in
     *) exit 2 ;;
 esac
 [[ "$2" == "$root/$which" ]]
-ELYSIA_MOUNT_OPTS="${*:3}" ELYSIA_XFS_LINUX_TEST=1 "$root/adapter" "$root/$which.img" "$2" "$1" </dev/null >>"$root/$which.log" 2>&1 &
-pid=$!
-for i in {1..100}; do
+# xfstests stops the test's systemd scope after each case. The FUSE
+# server must instead live until umount. Serialize reuse of each image.
+unit=elysia-$which-$$-${RANDOM}
+systemd-run --quiet --collect --unit="$unit" --service-type=exec \
+    --property="StandardOutput=append:$root/$which.log" \
+    --property="StandardError=append:$root/$which.log" \
+    --setenv=ELYSIA_XFS_LINUX_TEST=1 --setenv="ELYSIA_MOUNT_OPTS=${*:3}" \
+    /usr/bin/flock -w 8 "$root/$which.lock" "$root/adapter" "$root/$which.img" "$2" "$1"
+for i in {1..200}; do
     if mountpoint -q "$2"; then exit 0; fi
-    kill -0 "$pid" || { cat "$root/$which.log"; exit 1; }
+    systemctl is-active --quiet "$unit" || { tail -20 "$root/$which.log"; exit 1; }
     sleep .05
 done
+systemctl stop "$unit"
 exit 1
 HELPER
 sed -i "s|ROOTPATH|$root|" helper
@@ -92,26 +99,25 @@ export FUSE_SUBTYP=.elysia
 export FUSE_MOUNT_OPTIONS=""
 export RESULT_BASE=$RUNNER_TEMP/fstests-results
 CFG
-# Run short regressions before the full auto group. Preserve failures and
-# stop the job if the adapter cannot pass the entry cases.
+# Keep the short regression job independent of the longer auto run.
 sudo mount -t fuse.elysia elysia-test "$root/test"
+case "${1:-auto}" in
+    regressions) set -- 180 ./check -fuse generic/001 generic/002 generic/003 generic/005 generic/035 ;;
+    auto) set -- 900 ./check -fuse -g auto ;;
+    *) exit 2 ;;
+esac
 set +e
-sudo timeout --kill-after=15s 180 ./check -fuse generic/001 generic/002 generic/003 generic/005 generic/035
-smoke=$?
-if ((smoke==0)); then
-    sudo timeout --kill-after=15s 900 ./check -fuse -g auto
-else
-    echo "xfstests initial failures $smoke"
-    sudo find "$RUNNER_TEMP/fstests-results" -type f -name '*.out.bad' -exec head -20 {} \;
-    (exit "$smoke")
-fi
+sudo timeout --kill-after=15s "$@"
 status=$?
 echo "xfstests exit $status"
 for log in "$root/test.log" "$root/scratch.log"; do
     if [[ -f $log ]]; then tail -20 "$log"; fi
 done
 if [[ -d $RUNNER_TEMP/fstests-results ]]; then
-    sudo find "$RUNNER_TEMP/fstests-results" -type f -name '*.out.bad' -print | head -40
+    sudo find "$RUNNER_TEMP/fstests-results" -type f -name '*.out.bad' -exec head -16 {} \; | head -100
+    if [[ -f $RUNNER_TEMP/fstests-results/generic/035.full ]]; then
+        sudo tail -30 "$RUNNER_TEMP/fstests-results/generic/035.full"
+    fi
 fi
 set -e
 cleanup

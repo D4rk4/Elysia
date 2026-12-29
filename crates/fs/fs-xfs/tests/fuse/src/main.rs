@@ -132,6 +132,19 @@ impl Mount {
     }
 }
 impl Filesystem for Mount {
+    fn init(&mut self, _: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        // Linux uapi/linux/fuse.h. The worker exclusively owns the image.
+        // Let the kernel coalesce tiny appends on writeback-capable mounts.
+        const WRITEBACK_CACHE: u64 = 1 << 16;
+        if config.add_capabilities(WRITEBACK_CACHE).is_err() {
+            eprintln!("kernel FUSE writeback unavailable");
+        }
+        Ok(())
+    }
+    fn flush(&mut self, _: &Request<'_>, i: u64, _: u64, _: u64, r: ReplyEmpty) {
+        done(r, self.v.fsync(self.ino(i)))
+    }
+
     fn lookup(&mut self, _: &Request<'_>, p: u64, n: &OsStr, r: ReplyEntry) {
         self.entry(
             r,

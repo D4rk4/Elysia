@@ -135,7 +135,7 @@ copies this crate to a temporary directory to isolate workspace dependencies.
   `ELYSIA_XFS_LINUX_TEST=1 bash tests/quota_rt.sh` for the extra quota and
   realtime device scenarios.
 - `tests/fuse/run.sh` targets a disposable hosted runner only. It mounts
-  the Rust implementation through FUSE, checks five regressions, and on success attempts the xfstests auto
+  the Rust implementation through FUSE. Independent jobs check five regressions and attempt the xfstests auto
   group with a 15-minute budget. This exercises the adapter as well as the
   writer. Kernel XFS ioctls, a full xfstests pass and guest boot are separate
   requirements. Treat skips, failures and timeouts explicitly.

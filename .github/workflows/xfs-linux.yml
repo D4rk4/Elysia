@@ -38,6 +38,10 @@ jobs:
     if: github.repository == 'D4rk4/Elysia'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [regressions, auto]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,4 +51,4 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fuse-run"
           cp -R crates/fs/fs-xfs/. "$RUNNER_TEMP/fuse-run/"
           cd "$RUNNER_TEMP/fuse-run"
-          bash tests/fuse/run.sh
+          bash tests/fuse/run.sh "${{ matrix.group }}"
