@@ -2778,16 +2778,36 @@ mod tests {
         drop(file);
 
         // 1. Classic XFS v5 (crc=1, no rmapbt/reflink/finobt) bidirectional RW interop.
-        let status = Command::new("mkfs.xfs")
+        let accepts = |group: &str, option: &str| {
+            Command::new("mkfs.xfs")
+                .args(["-N", group, option])
+                .arg(&path)
+                .output()
+                .is_ok_and(|r| r.status.success())
+        };
+        let mut meta = String::from("crc=1,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0");
+        if accepts("-m", "metadir=0") {
+            meta.push_str(",metadir=0");
+        }
+        let mut inode = String::from("sparse=0");
+        for feature in ["nrext64=0", "exchange=0"] {
+            if accepts("-i", feature) {
+                inode.push(',');
+                inode.push_str(feature);
+            }
+        }
+        let mut mkfs = Command::new("mkfs.xfs");
+        if accepts("-n", "parent=0") {
+            mkfs.args(["-n", "parent=0"]);
+        }
+        let status = mkfs
             .args([
                 "-f",
                 "-q",
                 "-m",
-                "crc=1,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0",
+                &meta,
                 "-i",
-                "nrext64=0,sparse=0,exchange=0",
-                "-n",
-                "parent=0",
+                &inode,
                 "-b",
                 "size=4096",
                 "-s",
