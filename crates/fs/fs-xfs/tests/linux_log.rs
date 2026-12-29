@@ -1372,3 +1372,53 @@ fn quota_reuse_and_expiration_survive_reopen() {
     }
     fs.fsck_invariants().unwrap();
 }
+
+#[test]
+fn attribute_tree_remote_data_links_and_collapse() {
+    use fs_xfs::crc32c::xfs_write_crc;
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let before = v.view().unwrap().statfs().fdblocks;
+    let ino = v.transaction(|e| e.create(root, "attrs", 0o600)).unwrap();
+    for i in 0..10u8 {
+        v.transaction(|e| e.setxattr(ino, &format!("user.key{i}"), &[i; 1000]))
+            .unwrap();
+    }
+    v.transaction(|e| e.setxattr(ino, "user.remote", &[0xed; 8192]))
+        .unwrap();
+    let raw = v.unmount().unwrap().into_inner();
+    let mut v = RootVolume::mount(MemBlockDevice::from_vec(raw.clone())).unwrap();
+    let fs = v.view().unwrap();
+    assert_eq!(fs.listxattr(ino).unwrap().len(), 11);
+    assert_eq!(fs.getxattr(ino, "user.remote").unwrap(), [0xed; 8192]);
+    for i in 0..10u8 {
+        assert_eq!(
+            fs.getxattr(ino, &format!("user.key{i}")).unwrap(),
+            [i; 1000]
+        );
+    }
+    // This image uses power-of-two AGs. Follow the live attribute fork,
+    // since old copies may survive in the journal and freed blocks.
+    let di = ino as usize * 512;
+    let fork = di + 176 + usize::from(raw[di + 82]) * 8;
+    let mapping = fs_xfs::extent::Extent::decode(raw[fork..fork + 16].try_into().unwrap()).unwrap();
+    let node = mapping.start_block as usize * 4096;
+    assert_eq!(raw[node + 8..node + 10], [0x3e, 0xbe]);
+    for offset in [64, 71, 4096, 4096 + 4, 4096 + 48] {
+        let mut bad = raw.clone();
+        bad[node + offset] ^= 1;
+        let block = node + offset / 4096 * 4096;
+        xfs_write_crc(&mut bad[block..block + 4096], 12);
+        let fs = DiskXfs::mount(MemBlockDevice::from_vec(bad)).unwrap();
+        assert!(fs.listxattr(ino).is_err());
+    }
+    for i in 0..10u8 {
+        v.transaction(|e| e.removexattr(ino, &format!("user.key{i}")))
+            .unwrap();
+    }
+    v.transaction(|e| e.removexattr(ino, "user.remote"))
+        .unwrap();
+    let fs = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(fs.view().unwrap().statfs().fdblocks, before);
+    assert!(fs.view().unwrap().listxattr(ino).unwrap().is_empty());
+}

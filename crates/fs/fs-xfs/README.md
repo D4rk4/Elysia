@@ -77,7 +77,7 @@ explicitly before deployment. Default mkfs features vary.
 | Deferred work | Packed EFI32 and EFI64 with checked free ranges, CUI increment/decrement and RUI map/unmap (including shared) for written regular data when inode maps prove the prior tree state. Limited to 128 extents per intent and 4096 pending extents. Pending quota work, overlapping changes to one tree, COW staging, conversion, BUI, XMI and ATTRI can prevent recovery. |
 | Allocation | New 64-inode chunks, reclamation of unused 32-inode halves with `trim_inode_clusters`, multilevel free-space and inode trees, BMBT growth and shrink, sparse and unwritten ranges, partial writes, truncate, hole punching and fallocate. Repacking is bounded to 1020 extra AG tree blocks and 4096 BMBT blocks per level. |
 | Namespace | UTF-8 string API, regular files, directories, inline symlinks, hard links and atomic rename with optional replacement, exchange and privileged 0:0 whiteout creation. Shortform, block, leaf and one node level of directory indexes with one free-space block. |
-| Attributes | Shortform and one attribute leaf in one contiguous mapping. Remote values up to 64 KiB. No general attribute node tree. |
+| Attributes | Shortform, a single leaf or a DA3 node with up to 504 linked leaves in a contiguous mapping of at most 4096 blocks. Remote values up to 64 KiB. Deeper trees and fragmented forks are unsupported. |
 | Sharing | Reflink of written data, copy-on-write updates, multilevel refcount and reverse-map trees. No pending Linux COW staging reservations. |
 | Quotas | Checked user, group and project quotas with first allocation, transfers, block and inode hard and soft limits, expiration timers and project inheritance. No realtime quotas. |
 | Growth and repair | `grow` extends a pre-expanded device by up to 128 whole AGs. On clean copies, `repair_counters` recomputes totals, replaces damaged secondary checksums with matching geometry and UUID, and reconstructs checksum-damaged single-leaf cntbt and finobt roots from valid bnobt and inobt trees. Ambiguous identities, damaged primary trees and conflicting valid records require offline investigation. |
@@ -146,7 +146,7 @@ copies this crate to a temporary directory to isolate workspace dependencies.
   `ELYSIA_XFS_LINUX_TEST=1 bash tests/quota_rt.sh` for the extra quota and
   realtime device scenarios.
 - `tests/fuse/run.sh` targets a disposable hosted runner only. It mounts
-  the Rust implementation through FUSE. Independent jobs check seven regressions and attempt the xfstests auto
+  the Rust implementation through FUSE. Independent jobs check eight regressions and attempt the xfstests auto
   group with a 15-minute budget. This exercises the adapter as well as the
   writer. Kernel XFS ioctls, a full xfstests pass and guest boot are separate
   requirements. Treat skips, failures and timeouts explicitly.

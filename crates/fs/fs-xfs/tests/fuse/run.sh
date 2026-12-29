@@ -102,7 +102,7 @@ CFG
 # Keep the short regression job independent of the longer auto run.
 sudo mount -t fuse.elysia elysia-test "$root/test"
 case "${1:-auto}" in
-    regressions) set -- 180 ./check -fuse generic/001 generic/002 generic/003 generic/005 generic/025 generic/035 generic/078 ;;
+    regressions) set -- 180 ./check -fuse generic/001 generic/002 generic/003 generic/005 generic/020 generic/025 generic/035 generic/078 ;;
     auto) set -- 900 ./check -fuse -g auto ;;
     *) exit 2 ;;
 esac

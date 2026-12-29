@@ -128,6 +128,18 @@ fn quota(data: FileBlockDevice) {
     let q = fs.project_quota(80001).unwrap();
     assert_eq!((q.blocks, q.inodes), (2, 3));
     fs.fsck_invariants().unwrap();
+    let mut volume = volume;
+    let ino = volume
+        .transaction(|e| e.create(root, "attrs", 0o600))
+        .unwrap();
+    for i in 0..16u8 {
+        volume
+            .transaction(|e| e.setxattr(ino, &format!("user.item{i}"), &[i; 1000]))
+            .unwrap();
+    }
+    volume
+        .transaction(|e| e.setxattr(ino, "user.remote", &[0xa6; 65536]))
+        .unwrap();
     volume.unmount().unwrap();
 }
 

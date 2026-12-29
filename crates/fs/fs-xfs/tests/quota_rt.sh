@@ -60,6 +60,17 @@ check_charge u 5001
 check_charge g 6001
 check_charge p 70001
 check_charge p 80001
+python3 - "$mnt/attrs" <<'PYATTR'
+import os, sys
+p=sys.argv[1]
+assert len([k for k in os.listxattr(p) if k.startswith("user.")])==17
+for i in range(16):
+    assert os.getxattr(p,f"user.item{i}")==bytes([i])*1000
+assert os.getxattr(p,"user.remote")==b"\xa6"*65536
+os.setxattr(p,"user.item1",b"linux")
+assert os.getxattr(p,"user.item1")==b"linux"
+PYATTR
+echo "PASS Rust attribute node, leaf chain and remote value read and updated by Linux"
 [[ -c $mnt/upper && $(stat -c '%t:%T' "$mnt/upper") == 0:0 && -f $mnt/moved ]]
 rm "$mnt/upper" "$mnt/moved"
 echo "PASS Rust whiteout read and removed by Linux"
