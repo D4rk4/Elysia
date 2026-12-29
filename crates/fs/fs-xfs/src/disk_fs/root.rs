@@ -56,6 +56,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         let build = (|| {
             fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
             fs.dev.batch.as_mut().unwrap().pinned = self.pins.keys().copied().collect();
+            let usage = fs.usage()?;
             let mut edit = Edit {
                 fs: &mut fs,
                 failure: None,
@@ -65,6 +66,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                 return Err(err);
             }
             if fs.dirty {
+                fs.apply_quotas(usage)?;
                 let released = core::mem::take(&mut fs.dev.batch.as_mut().unwrap().freed);
                 let owners = if fs.shared_enabled() || fs.rmap_enabled() {
                     Some(fs.ownership()?)
@@ -142,7 +144,11 @@ impl<D: XfsBlockDevice> RootVolume<D> {
 }
 
 impl<D: XfsBlockDevice> Edit<'_, D> {
-    fn run<T>(&mut self, ino: u64, op: impl FnOnce(&mut DiskXfs<D>) -> Result<T>) -> Result<T> {
+    pub(super) fn run<T>(
+        &mut self,
+        ino: u64,
+        op: impl FnOnce(&mut DiskXfs<D>) -> Result<T>,
+    ) -> Result<T> {
         if let Some(err) = self.failure {
             return Err(err);
         }
@@ -241,7 +247,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             || self.features_log_incompat != 0
             || self.sb_raw[192] != 0
             || read_be_u32(&self.sb_raw, 196) > 1
-            || read_be_u16(&self.sb_raw, 176) != 0
+            || !matches!(read_be_u16(&self.sb_raw, 176), 0 | 5 | 7)
             || self.sb_raw[126] != 0
             || sb.agblocks % 4 != 0
         {

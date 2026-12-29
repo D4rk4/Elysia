@@ -9,6 +9,8 @@ mod ag_tree;
 mod attrs;
 mod layout;
 mod owners;
+mod quota;
+pub use quota::UserQuota;
 mod root;
 use crate::XfsError;
 use crate::ag::{XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC};

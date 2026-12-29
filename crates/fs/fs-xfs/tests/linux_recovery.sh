@@ -253,3 +253,27 @@ PY
     xfs_repair -n "$oracle"
     echo "PASS rootfs: reflink, Rust and Linux COW, rmapbt=$rmap"
 done
+
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
+mount_image "$oracle" rw,uquota
+xfs_quota -x -c 'limit -u bhard=16k 1234' "$mnt"
+unmount_image
+cargo run --offline --release --quiet --example rootfs -- "$oracle" quota
+xfs_repair -n "$oracle"
+mount_image "$oracle" rw,uquota
+[[ $(stat -c '%u' "$mnt/limited") == 1234 && $(cat "$mnt/limited") == quota ]]
+xfs_quota -x -c 'report -u -n -b' "$mnt" | awk '$1=="#1234" && $2==4 && $4==16{ok=1} END{exit !ok}'
+unmount_image
+echo "PASS rootfs: Linux user hard limit and accounting survived failed writes"
+
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
+cargo run --offline --release --quiet --example wrap -- "$oracle"
+mount_image "$oracle" rw
+[[ $(cat "$mnt/final") == wrapped ]]
+unmount_image
+xfs_repair -n "$oracle"
+echo "PASS rootfs: Linux replayed a post-wrap committed transaction"
