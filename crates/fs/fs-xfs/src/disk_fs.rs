@@ -10,6 +10,7 @@ mod attrs;
 mod layout;
 mod owners;
 mod quota;
+mod realtime;
 pub use quota::UserQuota;
 mod root;
 use crate::XfsError;
@@ -1915,6 +1916,12 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                         if di.mode == 0 {
                             return Err(XfsError::InvalidGeometry);
                         }
+                        if di.realtime {
+                            if self.dev.inner.realtime().is_none() || di.format != 2 {
+                                return Err(XfsError::UnsupportedVersion);
+                            }
+                            continue;
+                        }
                         if di.format == 2 || di.format == 3 {
                             let exts = self.load_data_extents(&di)?;
                             for e in &exts {
@@ -2029,6 +2036,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 } else {
                     raw[92..96]
                         .copy_from_slice(&read_be_u32(&old, 92).wrapping_add(1).to_be_bytes());
+                }
+                if di.realtime {
+                    raw[91] |= 1;
                 }
                 if read_be_u64(&raw, 120) & 16 != 0 {
                     raw[24..32].copy_from_slice(&u64::from(di.nextents).to_be_bytes());

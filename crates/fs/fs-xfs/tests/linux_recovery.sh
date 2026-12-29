@@ -13,7 +13,7 @@ skip() {
 [[ $(uname -s) == Linux ]] || skip "requires Linux"
 (( EUID == 0 )) || skip "requires root with loop mount permissions"
 (( $# == 0 )) || { echo "No arguments accepted" >&2; exit 2; }
-for tool in cargo mkfs.xfs xfs_repair python3 mount mountpoint umount losetup truncate mktemp cp cmp; do
+for tool in cargo mkfs.xfs xfs_io xfs_quota xfs_repair python3 mount mountpoint umount losetup truncate mktemp cp cmp; do
     command -v "$tool" >/dev/null || skip "missing $tool"
 done
 
@@ -218,7 +218,20 @@ unmount_image
 losetup -d "$aux_device"
 aux_device=
 cargo run --offline --release --quiet --example rootfs -- "$oracle" realtime "$work/aux.img"
-echo "PASS rootfs: Rust read file data from a Linux realtime device"
+aux_device=$(losetup --find --show "$work/aux.img")
+xfs_repair -n -r "$aux_device" "$oracle"
+mount_image "$oracle" "rw,rtdev=$aux_device"
+python3 - "$mnt" <<'PYRT'
+from pathlib import Path
+import sys
+mnt=Path(sys.argv[1])
+assert (mnt/"rt").read_bytes()==b"B"*8192
+assert (mnt/"second").read_bytes()==b"fresh"
+PYRT
+unmount_image
+losetup -d "$aux_device"
+aux_device=
+echo "PASS rootfs: Linux and Rust read and wrote files on a realtime device"
 
 rm -f -- "$oracle"
 truncate -s 512M "$oracle"

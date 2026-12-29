@@ -491,11 +491,15 @@ impl<'r, R: BlockRead> Replay<'r, R> {
         if flags & BLF_INODE_BUF != 0 {
             return self.apply_inode_buf(key.0, buf, &regions);
         }
+        // Inode clusters, legacy realtime and quota buffers contain
+        // raw words or per-record CRCs, not an XFS metadata header.
+        let raw = matches!(flags >> 11, 1..=3 | 8 | 19 | 20);
         // The block as it stands says whether it already holds this change.
-        if let Some((lsn_off, _)) = lsn_crc_offsets(&buf) {
-            if newer_or_same(be::u64_at(&buf, lsn_off), lsn) {
-                return Ok(());
-            }
+        if !raw
+            && let Some((lsn_off, _)) = lsn_crc_offsets(&buf)
+            && newer_or_same(be::u64_at(&buf, lsn_off), lsn)
+        {
+            return Ok(());
         }
         for &(at, region) in &regions {
             let end = at.checked_add(region.len()).ok_or_else(refuse)?;
@@ -505,7 +509,7 @@ impl<'r, R: BlockRead> Replay<'r, R> {
         }
         // The block as replayed says what it is now: a freshly allocated block
         // gets its type from the logged chunks.
-        if let Some((lsn_off, crc_off)) = lsn_crc_offsets(&buf) {
+        if !raw && let Some((lsn_off, crc_off)) = lsn_crc_offsets(&buf) {
             buf[lsn_off..lsn_off + 8].copy_from_slice(&lsn.to_be_bytes());
             let sum = crc::checksum(&buf, crc_off);
             buf[crc_off..crc_off + 4].copy_from_slice(&sum.to_le_bytes());

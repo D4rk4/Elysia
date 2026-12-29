@@ -28,11 +28,29 @@ fn main() {
             let v = DiskXfs::mount(DeviceSet {
                 data: FileBlockDevice::open_read_only(&path).unwrap(),
                 log: None,
-                realtime: Some(FileBlockDevice::open_read_only(aux).unwrap()),
+                realtime: Some(FileBlockDevice::open_read_only(&aux).unwrap()),
             })
             .unwrap();
             let ino = v.lookup(v.superblock().rootino, "rt").unwrap();
             assert_eq!(v.read(ino, 0, 4096).unwrap(), [65; 4096]);
+            drop(v);
+            let mut w = RootVolume::mount(DeviceSet {
+                data: FileBlockDevice::open(&path).unwrap(),
+                log: None,
+                realtime: Some(FileBlockDevice::open(&aux).unwrap()),
+            })
+            .expect("mount realtime");
+            let r = w.view().unwrap().superblock().rootino;
+            assert_eq!(
+                w.replace_realtime(r, "rt", &[66; 8192])
+                    .expect("replace rt"),
+                ino
+            );
+            let second = w
+                .replace_realtime(r, "second", b"fresh")
+                .expect("create rt");
+            assert_eq!(w.view().unwrap().read(second, 0, 4096).unwrap(), b"fresh");
+            w.unmount().unwrap();
         }
         return;
     }

@@ -241,8 +241,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     fn check_profile(&self) -> Result<alloc::collections::BTreeSet<u64>> {
         let mut orphans = alloc::collections::BTreeSet::new();
         let sb = &self.sb;
+        self.check_rt_geometry()?;
         if !self.dev.native
-            || self.dev.inner.realtime().is_some()
             || sb.blocksize != 4096
             || sb.sectsize != 512
             || sb.inodesize != 512
@@ -346,7 +346,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if di.anextents != 0 {
             self.read_attrs(&di)?;
         }
-        if (di.nlink == 0 && !orphan)
+        if di.realtime
+            || (di.nlink == 0 && !orphan)
             || !matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
             || (di.forkoff != 0 && di.aformat != 1 && !(di.aformat == 2 && di.anextents <= 1))
             || (di.ftype() == FileType::Symlink && di.format != 1)

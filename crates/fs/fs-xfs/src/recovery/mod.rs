@@ -278,9 +278,6 @@ impl<D: XfsBlockDevice> View<D> {
             return Err(XfsError::UnsupportedVersion);
         }
         let state = log::state(&mut &*journal, &sb)?;
-        if read_be_u64(raw, 16) != 0 && !matches!(state, log::LogState::Clean) {
-            return Err(XfsError::UnsupportedVersion);
-        }
         let overlay = replay::recover(&mut &inner, &sb, state)?;
         Ok(Self {
             inner,

@@ -13,6 +13,10 @@ pub trait XfsBlockDevice {
     fn write_external_log(&mut self, _off: u64, _data: &[u8]) -> Result<(), XfsError> {
         Err(XfsError::UnsupportedVersion)
     }
+    /// Write uncommitted realtime data. Flush must cover this device too.
+    fn write_realtime(&mut self, _off: u64, _bytes: &[u8]) -> Result<(), XfsError> {
+        Err(XfsError::UnsupportedVersion)
+    }
     /// An optional separate realtime data device.
     fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
         None
@@ -244,6 +248,9 @@ impl<D: XfsBlockDevice> XfsBlockDevice for CachedDevice<D> {
     fn write_external_log(&mut self, o: u64, d: &[u8]) -> Result<(), XfsError> {
         self.inner.write_external_log(o, d)
     }
+    fn write_realtime(&mut self, o: u64, d: &[u8]) -> Result<(), XfsError> {
+        self.inner.write_realtime(o, d)
+    }
     fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
         self.inner.realtime()
     }
@@ -300,7 +307,7 @@ pub struct DeviceSet<D> {
     pub data: D,
     /// External log, exactly when sb_logstart is zero and sb_logblocks is nonzero.
     pub log: Option<D>,
-    /// Separate realtime data region. Only read-only mounts are supported.
+    /// Separate realtime data region.
     pub realtime: Option<D>,
 }
 impl<D: XfsBlockDevice> XfsBlockDevice for DeviceSet<D> {
@@ -322,11 +329,20 @@ impl<D: XfsBlockDevice> XfsBlockDevice for DeviceSet<D> {
             .ok_or(XfsError::UnsupportedVersion)?
             .write_bytes(off, bytes)
     }
+    fn write_realtime(&mut self, o: u64, d: &[u8]) -> Result<(), XfsError> {
+        self.realtime
+            .as_mut()
+            .ok_or(XfsError::UnsupportedVersion)?
+            .write_bytes(o, d)
+    }
     fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
         self.realtime.as_ref().map(|d| d as &dyn XfsBlockDevice)
     }
     fn flush(&mut self) -> Result<(), XfsError> {
         self.data.flush()?;
+        if let Some(rt) = &mut self.realtime {
+            rt.flush()?;
+        }
         if let Some(log) = &mut self.log {
             log.flush()?;
         }
