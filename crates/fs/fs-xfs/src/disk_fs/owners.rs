@@ -1,10 +1,9 @@
-//! Rebuild small refcount and reverse-map leaves from validated ownership.
-//! Files with more complex ownership or trees must keep using read-only mount.
+//! Verify extent ownership, count shared references and compute reverse maps.
 use super::*;
-use crate::btree::ShortBtreeHeader;
+
 type Result<T> = core::result::Result<T, XfsError>;
-const REF: u32 = 0x52334643;
-const RMAP: u32 = 0x524d4233;
+pub(super) const REF: u32 = 0x52334643;
+pub(super) const RMAP: u32 = 0x524d4233;
 const INODES: u64 = u64::MAX - 6;
 const UNWRITTEN: u64 = 1 << 61;
 const BMBT: u64 = 1 << 62;
@@ -76,7 +75,7 @@ impl Owners {
         }
         Ok(out)
     }
-    fn refcounts(&self, shift: u8, ag: &AgState) -> Result<Vec<u8>> {
+    pub(super) fn refcounts(&self, shift: u8, ag: &AgState) -> Result<Vec<u8>> {
         let base = u64::from(ag.seqno) << shift;
         let last = base + u64::from(ag.length);
         let mut records = Vec::new();
@@ -199,142 +198,75 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         Ok(o)
     }
-
-    fn owner_leaf(&self, ag: &AgState, magic: u32) -> Result<(u64, Vec<u8>)> {
-        let base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * 4096;
-        let mut agf = [0; 512];
-        self.dev.read_bytes(base + 512, &mut agf)?;
-        let (ptr, height, blocks) = if magic == REF {
-            (88, 92, 84)
-        } else {
-            (24, 36, 80)
-        };
-        let blk = read_be_u32(&agf, ptr);
-        if blk == 0
-            || blk >= ag.length
-            || read_be_u32(&agf, height) != 1
-            || read_be_u32(&agf, blocks) != 1
-        {
-            return Err(XfsError::UnsupportedVersion);
-        }
-        let off = base + u64::from(blk) * 4096;
-        let mut buf = alloc::vec![0;4096];
-        self.dev.read_bytes(off, &mut buf)?;
-        let h = ShortBtreeHeader::decode_and_verify(&buf, magic, ag.seqno, &self.meta_uuid)?;
-        if h.level != 0 || h.blkno != off / 512 {
-            return Err(XfsError::InvalidGeometry);
-        }
-        Ok((off, buf))
-    }
-    pub(super) fn check_shared(&self) -> Result<()> {
-        let o = self.ownership()?;
-        for ag in &self.ags {
-            if self.shared_enabled() {
-                let (_, buf) = self.owner_leaf(ag, REF)?;
-                let n = read_be_u16(&buf, 6) as usize;
-                if buf.get(56..56 + n * 12) != Some(o.refcounts(self.agblklog, ag)?.as_slice()) {
-                    return Err(XfsError::ConservationViolation);
-                }
-            }
-            if self.rmap_enabled() {
-                let (_, buf) = self.owner_leaf(ag, RMAP)?;
-                if ag.btreeblks != 0 || ag.inobt_level != 1 || ag.finobt_level > 1 {
-                    return Err(XfsError::UnsupportedVersion);
-                }
-                let data = reverse_map(&buf, &o.maps[ag.seqno as usize])?;
-                if buf.get(56..56 + read_be_u16(&buf, 6) as usize * 24) != Some(data.as_slice()) {
-                    return Err(XfsError::ConservationViolation);
-                }
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn persist_owners(&mut self, o: &Owners) -> Result<()> {
-        for ag in &self.ags {
-            for (magic, enabled, width) in [
-                (REF, self.shared_enabled(), 12),
-                (RMAP, self.rmap_enabled(), 24),
-            ] {
-                if !enabled {
-                    continue;
-                }
-                let (off, mut buf) = self.owner_leaf(ag, magic)?;
-                let data = if magic == REF {
-                    o.refcounts(self.agblklog, ag)?
-                } else {
-                    if ag.btreeblks != 0 || ag.inobt_level != 1 || ag.finobt_level > 1 {
-                        return Err(XfsError::NoSpace);
-                    }
-                    reverse_map(&buf, &o.maps[ag.seqno as usize])?
-                };
-                if data.len() > 4096 - 56 {
-                    return Err(XfsError::NoSpace);
-                }
-                buf[6..8].copy_from_slice(&((data.len() / width) as u16).to_be_bytes());
-                buf[24..32].fill(0);
-                buf[56..].fill(0);
-                buf[56..56 + data.len()].copy_from_slice(&data);
-                xfs_write_crc(&mut buf, 52);
-                self.dev.write_bytes(off, &buf)?;
-            }
-        }
-        Ok(())
-    }
 }
-fn reverse_map(buf: &[u8], maps: &[Mapping]) -> Result<Vec<u8>> {
-    let mut list = maps.to_vec();
-    let n = read_be_u16(buf, 6) as usize;
-    for r in buf
-        .get(56..56 + n * 24)
-        .ok_or(XfsError::InvalidGeometry)?
-        .chunks_exact(24)
-    {
-        let owner = read_be_u64(r, 8);
-        if owner == u64::MAX - 8 {
-            return Err(XfsError::UnsupportedVersion);
-        }
-        if owner >> 63 != 0 && owner != INODES {
+
+impl Owners {
+    // One owner for every block in each AG btree, including the rmap
+    // tree itself. Active entries on the AGFL still belong to OWN_AG.
+    pub(super) fn reverse(
+        &self,
+        ag: &AgState,
+        log: Option<(u32, u32)>,
+        nodes: &[(u32, u32)],
+    ) -> Result<Vec<u8>> {
+        let mut list = self.maps[ag.seqno as usize].clone();
+        let mut add = |start, len, owner| {
             list.push(Mapping {
-                start: read_be_u32(r, 0),
-                len: read_be_u32(r, 4),
+                start,
+                len,
                 owner,
-                offset: read_be_u64(r, 16),
-            });
+                offset: 0,
+            })
+        };
+        add(0, 1, u64::MAX - 2);
+        if let Some((start, n)) = log {
+            add(start, n, u64::MAX - 3);
         }
-    }
-    list.sort_unstable_by_key(|r| {
-        (
-            r.owner,
-            r.offset & (ATTR | BMBT | UNWRITTEN),
-            r.start,
-            r.offset,
-        )
-    });
-    let mut merged = Vec::<Mapping>::new();
-    for r in list {
-        if let Some(last) = merged.last_mut()
-            && last.owner == r.owner
-            && last.start.checked_add(last.len) == Some(r.start)
-            && if r.owner >> 63 != 0 || r.offset & BMBT != 0 {
-                last.offset == r.offset
+        for &b in &ag.fl_blocks {
+            add(b, 1, u64::MAX - 4);
+        }
+        for &(b, kind) in nodes {
+            let owner = match kind {
+                XFS_IBT_CRC_MAGIC | XFS_FIBT_CRC_MAGIC => u64::MAX - 5,
+                REF => u64::MAX - 7,
+                _ => u64::MAX - 4,
+            };
+            add(b, 1, owner);
+        }
+        list.sort_unstable_by_key(|r| {
+            (
+                r.owner,
+                r.offset & (ATTR | BMBT | UNWRITTEN),
+                r.start,
+                r.offset,
+            )
+        });
+        let mut merged = Vec::<Mapping>::new();
+        for r in list {
+            if let Some(last) = merged.last_mut()
+                && last.owner == r.owner
+                && last.start.checked_add(last.len) == Some(r.start)
+                && if r.owner >> 63 != 0 || r.offset & BMBT != 0 {
+                    last.offset == r.offset
+                } else {
+                    last.offset + u64::from(last.len) == r.offset
+                }
+            {
+                last.len = last.len.checked_add(r.len).ok_or(XfsError::Overflow)?;
             } else {
-                last.offset + u64::from(last.len) == r.offset
+                merged.push(r);
             }
-        {
-            last.len = last.len.checked_add(r.len).ok_or(XfsError::Overflow)?;
-        } else {
-            merged.push(r);
         }
+        merged.sort_unstable_by_key(|r| (r.start, r.owner, r.offset & !UNWRITTEN));
+        let mut out = Vec::new();
+        for r in merged {
+            out.extend_from_slice(&r.start.to_be_bytes());
+            out.extend_from_slice(&r.len.to_be_bytes());
+            out.extend_from_slice(&r.owner.to_be_bytes());
+            out.extend_from_slice(&r.offset.to_be_bytes());
+        }
+        Ok(out)
     }
-    merged.sort_unstable_by_key(|r| (r.start, r.owner, r.offset & !UNWRITTEN));
-    let mut out = Vec::new();
-    for r in merged {
-        out.extend_from_slice(&r.start.to_be_bytes());
-        out.extend_from_slice(&r.len.to_be_bytes());
-        out.extend_from_slice(&r.owner.to_be_bytes());
-        out.extend_from_slice(&r.offset.to_be_bytes());
-    }
-    Ok(out)
 }
 
 impl<D: XfsBlockDevice> DiskXfs<D> {

@@ -2370,9 +2370,6 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     fn persist_ag(&mut self, agno: usize) -> Result<(), XfsError> {
-        if self.ongoing() {
-            self.repack_ag(agno)?;
-        }
         let bs = u64::from(self.sb.blocksize);
         let ag = &self.ags[agno];
         let ag_base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * bs;

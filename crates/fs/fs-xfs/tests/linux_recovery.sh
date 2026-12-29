@@ -163,6 +163,9 @@ mount_image "$oracle" rw
 [[ $(cat "$mnt/home/file-7-9") == rootfs ]]
 python3 - "$mnt/home/file-7-9" <<'PY'
 import os,sys
+assert os.stat(sys.argv[1]).st_mtime_ns==1700000000123456789
+assert os.stat(sys.argv[1]).st_nlink==2
+assert os.path.samefile(sys.argv[1], os.path.join(os.path.dirname(sys.argv[1]),"..","alias"))
 assert os.getxattr(sys.argv[1],"user.origin")==b"AgeNTOS"
 assert os.getxattr(sys.argv[1],"user.large")==bytes([42])*65536
 PY
@@ -251,10 +254,13 @@ for rmap in 0 1; do
     cargo run --offline --release --quiet --example rootfs -- "$oracle" share
     xfs_repair -n "$oracle"
     mount_image "$oracle" rw
+    python3 -c 'import sys,os;assert os.stat(sys.argv[1]).st_mtime_ns==2500000000123456789' "$mnt/original"
     python3 - "$mnt" <<'PY'
 import os,sys
 from pathlib import Path
 root=Path(sys.argv[1])
+for name in ("segments","segments.copy"):
+    assert (root/name).read_bytes()==b"".join(bytes([k%256])+bytes(4095 if k<359 else 0) for k in range(360))
 assert (root/"original").read_bytes()==b"c"*12288
 assert (root/"clone").read_bytes()==b"c"*4096+b"cow"+b"c"*8189
 with (root/"clone").open("r+b") as f:
@@ -264,7 +270,12 @@ assert (root/"original").read_bytes()==b"c"*12288
 PY
     unmount_image
     xfs_repair -n "$oracle"
-    echo "PASS rootfs: reflink, Rust and Linux COW, rmapbt=$rmap"
+    cargo run --offline --release --quiet --example rootfs -- "$oracle" unshare
+    xfs_repair -n "$oracle"
+    mount_image "$oracle" ro
+    [[ $(stat -c '%s' "$mnt/segments") == 1 && ! -e $mnt/segments.copy && ! -e $mnt/filler ]]
+    unmount_image
+    echo "PASS rootfs: reflink, Rust and Linux COW, multilevel tree growth and shrink, rmapbt=$rmap"
 done
 
 rm -f -- "$oracle"

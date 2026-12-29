@@ -754,3 +754,42 @@ fn rootfs_deferred_free_is_durable_and_idempotent() {
     assert!(RootVolume::mount(&mut t).is_err());
     assert!(t.writes.is_empty());
 }
+
+#[test]
+fn rootfs_link_rename_delete_and_set_times() {
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    let (a, d) = v
+        .transaction(|edit| {
+            let d = edit.mkdir(r, "bin", 0o755)?;
+            let a = edit.create(r, "tool", 0o755)?;
+            edit.link(a, d, "alias")?;
+            edit.set_times(a, Some((-2, 1)), Some((1000, 123)), None)?;
+            edit.write(a, 0, b"busy")?;
+            edit.rename(r, "tool", d, "alias", false)?;
+            Ok((a, d))
+        })
+        .unwrap();
+    assert_eq!(v.view().unwrap().getattr(a).unwrap().nlink, 2);
+    assert_eq!(
+        v.transaction(|e| e.link(d, r, "bad")),
+        Err(XfsError::InvalidFileType)
+    );
+    assert_eq!(
+        v.transaction(|e| e.set_times(a, Some((5, 1_000_000_000)), None, None)),
+        Err(XfsError::InvalidGeometry)
+    );
+    assert_eq!(
+        v.transaction(|e| e.set_times(a, None, Some((i64::MAX, 0)), None)),
+        Err(XfsError::Overflow)
+    );
+    v.transaction(|e| e.unlink(r, "tool")).unwrap();
+    let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+    let ino = fs.lookup(d, "alias").unwrap();
+    let attr = fs.getattr(ino).unwrap();
+    assert_eq!(
+        (attr.ino, attr.nlink, attr.atime_sec, attr.mtime_sec),
+        (a, 1, -2, 1000)
+    );
+    assert_eq!(fs.read(ino, 0, 9).unwrap(), b"busy");
+}

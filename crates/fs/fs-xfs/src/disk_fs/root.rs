@@ -91,10 +91,8 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                     fs.release_blocks(block, count)?;
                 }
                 for n in 0..fs.ags.len() {
+                    fs.repack_ag(n, owners.as_ref())?;
                     fs.persist_ag(n)?;
-                }
-                if let Some(ref o) = owners {
-                    fs.persist_owners(o)?;
                 }
                 fs.persist_superblocks()?;
                 fs.fsck_invariants()?;
@@ -638,6 +636,88 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
                 fs.dev.write_bytes(off, &raw)?;
             }
             Ok(ino)
+        })
+    }
+}
+
+impl<D: XfsBlockDevice> Edit<'_, D> {
+    /// Link a regular file or symlink into another directory on this volume.
+    pub fn link(&mut self, ino: u64, parent: u64, name: &str) -> Result<()> {
+        self.run(ino, |fs| {
+            validate_name(name)?;
+            fs.check_user_inode(parent)?;
+            let mut file = fs.read_inode(ino)?;
+            if file.ftype() == FileType::Directory || file.nlink == 0 {
+                return Err(XfsError::InvalidFileType);
+            }
+            if file.nlink >= i32::MAX as u32 {
+                return Err(XfsError::NoSpace);
+            }
+            let mut dir = fs.read_inode(parent)?;
+            if dir.ftype() != FileType::Directory {
+                return Err(XfsError::InvalidFileType);
+            }
+            let (gp, mut entries) = fs.read_dir_entries(&dir)?;
+            if entries.iter().any(|e| e.name == name) {
+                return Err(XfsError::AlreadyExists);
+            }
+            entries.push(DirEntry {
+                ino,
+                ftype: file.ftype(),
+                name: name.to_string(),
+            });
+            file.nlink += 1;
+            fs.write_dir_entries(&mut dir, gp.unwrap_or(parent), &entries)?;
+            fs.write_inode(&dir)?;
+            fs.write_inode(&file)?;
+            fs.log_txn(ino, b"link")
+        })
+    }
+
+    /// Set timestamps supplied by the VFS as (Unix seconds, nanoseconds).
+    /// Omitted timestamps keep their old values. Allows import with exact
+    /// timestamps without requiring a clock inside a no_std storage library.
+    pub fn set_times(
+        &mut self,
+        ino: u64,
+        access: Option<(i64, u32)>,
+        modify: Option<(i64, u32)>,
+        change: Option<(i64, u32)>,
+    ) -> Result<()> {
+        self.run(ino, |fs| {
+            let off = fs.ino_to_byte_offset(ino)?;
+            let mut raw = [0; 512];
+            fs.dev.read_bytes(off, &mut raw)?;
+            let big = read_be_u64(&raw, 120) & 8 != 0;
+            let convert = !big && fs.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_BIGTIME != 0;
+            for (p, time) in [(32, access), (40, modify), (48, change), (144, None)] {
+                let (s, ns) = match time {
+                    Some(v) => v,
+                    None if convert => (
+                        i64::from(read_be_u32(&raw, p) as i32),
+                        read_be_u32(&raw, p + 4),
+                    ),
+                    None => continue,
+                };
+                if ns >= 1_000_000_000 {
+                    return Err(XfsError::InvalidGeometry);
+                }
+                if big || convert {
+                    let v = (i128::from(s) + (1i128 << 31)) * 1_000_000_000 + i128::from(ns);
+                    let v = u64::try_from(v).map_err(|_| XfsError::Overflow)?;
+                    raw[p..p + 8].copy_from_slice(&v.to_be_bytes());
+                } else {
+                    let s = i32::try_from(s).map_err(|_| XfsError::Overflow)?;
+                    raw[p..p + 4].copy_from_slice(&s.to_be_bytes());
+                    raw[p + 4..p + 8].copy_from_slice(&ns.to_be_bytes());
+                }
+            }
+            if convert {
+                raw[127] |= 8;
+            }
+            xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
+            fs.dev.write_bytes(off, &raw)?;
+            fs.log_txn(ino, b"times")
         })
     }
 }

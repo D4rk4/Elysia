@@ -82,11 +82,23 @@ fn main() {
         v.unmount().unwrap();
         return;
     }
+    if env::args().nth(2).as_deref() == Some("unshare") {
+        let i = v.view().unwrap().lookup(r, "segments").unwrap();
+        v.transaction(|e| {
+            e.unlink(r, "segments.copy")?;
+            e.unlink(r, "filler")?;
+            e.truncate(i, 1)
+        })
+        .unwrap();
+        v.unmount().unwrap();
+        return;
+    }
     if env::args().nth(2).as_deref() == Some("share") {
         let file = v
             .transaction(|e| {
                 let i = e.create(r, "original", 0o600)?;
                 e.write(i, 0, &[99; 12288])?;
+                e.set_times(i, None, Some((2_500_000_000, 123_456_789)), None)?;
                 Ok(i)
             })
             .expect("create shared source");
@@ -96,6 +108,18 @@ fn main() {
         v.transaction(|e| e.write(copy, 4096, b"cow"))
             .expect("unshare");
         assert_eq!(v.view().unwrap().read(file, 4096, 3).unwrap(), b"ccc");
+        // Interleave two data streams to force more than 336 separate
+        // shared runs and exercise internal rmap and refcount nodes.
+        v.transaction(|e| {
+            let first = e.create(r, "segments", 0o600)?;
+            let filler = e.create(r, "filler", 0o600)?;
+            for k in 0..360u64 {
+                e.write(first, k * 4096, &[k as u8])?;
+                e.write(filler, k * 4096, b"z")?;
+            }
+            e.reflink(first, r, "segments.copy", 0o600)
+        })
+        .expect("split ownership trees");
         v.unmount().unwrap();
         return;
     }
@@ -142,6 +166,8 @@ fn main() {
             e.setxattr(ino, "user.origin", b"AgeNTOS")?;
             e.setxattr(ino, "user.large", &[42; 65536])?;
             e.rename(d, "file-0-0", d, "file-7-9", false)?;
+            e.link(ino, r, "alias")?;
+            e.set_times(ino, None, Some((1_700_000_000, 123_456_789)), None)?;
             e.unlink(d, "file-1-0")
         })
         .unwrap();
