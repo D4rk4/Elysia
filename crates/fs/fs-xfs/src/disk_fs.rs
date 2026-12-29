@@ -1876,7 +1876,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             let mut sb_raw = [0u8; XFS_SB_SECTOR_SIZE];
             self.dev.read_bytes(ag_base, &mut sb_raw)?;
             let parsed_sb = decode_sb_strict(&self.dev, ag_base, &sb_raw)?;
-            if parsed_sb.dblocks != self.sb.dblocks || parsed_sb.agcount != self.sb.agcount {
+            if parsed_sb.dblocks != self.sb.dblocks
+                || parsed_sb.agcount != self.sb.agcount
+                || parsed_sb.uuid != self.sb.uuid
+                || parsed_sb.agblocks != self.sb.agblocks
+            {
                 return Err(XfsError::InvalidGeometry);
             }
             let bno = load_alloc_btree(
@@ -1931,11 +1935,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                                     .ok_or(XfsError::InvalidGeometry)?;
                                 let rel = e.start_block & ((1u64 << self.agblklog) - 1);
                                 let n = u64::from(e.block_count);
+                                let runs = group.free_tree.runs();
+                                let free = runs.partition_point(|&(s, count)| s + count <= rel);
                                 if rel == 0
                                     || rel + n > u64::from(group.length)
-                                    || group.free_tree.runs().iter().any(|&(s, count)| {
-                                        crate::extent::ranges_overlap(rel, n, s, count)
-                                    })
+                                    || runs.get(free).is_some_and(|&(s, _)| s < rel + n)
                                 {
                                     return Err(XfsError::ConservationViolation);
                                 }
@@ -1956,8 +1960,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 }
             }
         }
-        if self.shared_enabled() || self.rmap_enabled() {
-            self.check_shared()?;
+        if self.shared_enabled()
+            || self.rmap_enabled()
+            || self.dev.native
+                && self.sb.blocksize == 4096
+                && self.sb.inodesize == 512
+                && self.sb.sectsize == 512
+        {
+            self.check_ownership()?;
+            self.check_realtime_bitmap()?;
         } else if has_any_overlap(&all_phys) {
             return Err(XfsError::ExtentOverlap);
         }

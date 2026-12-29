@@ -150,3 +150,51 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         Ok(ino)
     }
 }
+
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    pub(super) fn check_realtime_bitmap(&self) -> Result<()> {
+        if self.dev.inner.realtime().is_none() {
+            return Ok(());
+        }
+        self.check_rt_geometry()?;
+        let n = read_be_u64(&self.sb_raw, 16) as usize;
+        let mut bitmap = alloc::vec![0;BS];
+        self.dev.read_bytes(self.rt_meta(64)?, &mut bitmap)?;
+        let mut busy = 0;
+        for ag in &self.ags {
+            for chunk in &ag.inobt_recs {
+                for bit in 0..64 {
+                    if chunk.free_bitmap & (1 << bit) != 0 {
+                        continue;
+                    }
+                    let ino = (u64::from(ag.seqno) << (self.agblklog + 3))
+                        + u64::from(chunk.startino + bit);
+                    let di = self.read_inode(ino)?;
+                    if !di.realtime {
+                        continue;
+                    }
+                    for e in self.load_data_extents(&di)? {
+                        let end = e.start_block + u64::from(e.block_count);
+                        if end > n as u64 {
+                            return Err(XfsError::InvalidGeometry);
+                        }
+                        for i in e.start_block as usize..end as usize {
+                            let mask = 1 << (i % 8);
+                            if bitmap[i / 8] & mask != 0 {
+                                return Err(XfsError::ExtentOverlap);
+                            }
+                            bitmap[i / 8] |= mask;
+                            busy += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (0..n).any(|i| bitmap[i / 8] & (1 << (i % 8)) == 0)
+            || n as u64 - busy != read_be_u64(&self.sb_raw, 152)
+        {
+            return Err(XfsError::ConservationViolation);
+        }
+        Ok(())
+    }
+}

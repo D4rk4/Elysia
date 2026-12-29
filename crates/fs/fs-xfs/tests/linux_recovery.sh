@@ -270,6 +270,8 @@ assert (root/"original").read_bytes()==b"c"*12288
 PY
     unmount_image
     xfs_repair -n "$oracle"
+    truncate -s 768M "$oracle"
+    cargo run --offline --release --quiet --example rootfs -- "$oracle" grow
     cargo run --offline --release --quiet --example rootfs -- "$oracle" unshare
     xfs_repair -n "$oracle"
     mount_image "$oracle" ro

@@ -308,17 +308,29 @@ pub(super) enum LogState {
     Dirty(Vec<Record>),
 }
 
-/// No writes are permitted when the physical end differs from the end
-/// recovered by the tolerant read-only scanner (e.g. a torn last record).
+/// Only discard a torn last record if the replacement checkpoint covers
+/// it completely and the scanner found exactly the same cut. Earlier damage
+/// or a larger torn record requires a separate recovery tool.
 pub(super) fn cursor<R: BlockRead>(
     reader: &mut R,
     sb: &Superblock,
 ) -> Result<(super::write::Cursor, bool, super::replay::Deferred)> {
     let log = Log::new(sb)?;
-    let Some(Head::At(head)) = log.head(reader)? else {
+    let Some(Head::At(mut head)) = log.head(reader)? else {
         return Err(refuse());
     };
-    let last = log.last_before(reader, head, sb)?;
+    let mut last = log.last_before(reader, head, sb)?;
+    let cut = if !last.crc_ok && last.next == head && log.distance(last.start, head) == 2 {
+        if log.read_range(reader, sb, last.tail_lsn, head)?.err() != Some(last.start) {
+            return Err(refuse());
+        }
+        let cut = last.lsn;
+        head = last.start;
+        last = log.last_before(reader, head, sb)?;
+        Some(cut)
+    } else {
+        None
+    };
     if last.next != head || !last.crc_ok || (last.fmt != FMT_LINUX_LE && !last.is_unmount()) {
         return Err(refuse());
     }
@@ -328,6 +340,9 @@ pub(super) fn cursor<R: BlockRead>(
         if cycle == HEADER_MAGIC {
             cycle += 1;
         }
+    }
+    if cut.is_some_and(|lsn| lsn != ((u64::from(cycle) << 32) | head)) {
+        return Err(refuse());
     }
     let mut work = super::replay::Deferred::default();
     if !last.is_unmount() {
@@ -351,7 +366,7 @@ pub(super) fn cursor<R: BlockRead>(
             block: head as u32,
             capacity: u32::try_from(log.bbnum).map_err(|_| refuse())?,
         },
-        last.is_unmount(),
+        last.is_unmount() && cut.is_none(),
         work,
     ))
 }

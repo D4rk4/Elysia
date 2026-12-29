@@ -793,3 +793,42 @@ fn rootfs_link_rename_delete_and_set_times() {
     );
     assert_eq!(fs.read(ino, 0, 9).unwrap(), b"busy");
 }
+
+#[test]
+fn rootfs_short_torn_tail_can_resume_writing() {
+    let mut t = trace();
+    let original = t.dev.as_slice().to_vec();
+    populate(&mut t).unwrap();
+    for cut in [t.barriers[2] - 1, t.barriers[4] - 1] {
+        let mut raw = original.clone();
+        for (off, data) in &t.writes[..=cut] {
+            let start = *off as usize;
+            raw[start..start + data.len()].copy_from_slice(data);
+        }
+        raw[t.writes[cut].0 as usize + 512 + 31] ^= 1;
+        let mut v = RootVolume::mount(MemBlockDevice::from_vec(raw)).unwrap();
+        let r = v.view().unwrap().superblock().rootino;
+        assert_eq!(
+            v.view().unwrap().lookup(r, "home").is_ok(),
+            cut == t.barriers[4] - 1
+        );
+        v.transaction(|e| e.create(r, "resume", 0o644)).unwrap();
+        let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+        assert!(fs.lookup(r, "resume").is_ok());
+        assert_eq!(fs.lookup(r, "home").is_ok(), cut == t.barriers[4] - 1);
+    }
+}
+#[test]
+fn offline_secondary_repair_refuses_mismatched_uuid() {
+    let mut image = trace().dev.into_inner();
+    let second = 128 * 4096;
+    image[second + 224] ^= 1;
+    assert!(RootVolume::mount(MemBlockDevice::from_vec(image.clone())).is_err());
+    let fixed = RootVolume::repair_counters(MemBlockDevice::from_vec(image.clone())).unwrap();
+    RootVolume::mount(fixed).unwrap().unmount().unwrap();
+    image[second + 32] ^= 1;
+    let mut t = trace();
+    t.dev = MemBlockDevice::from_vec(image);
+    assert!(RootVolume::repair_counters(&mut t).is_err());
+    assert!(t.writes.is_empty());
+}

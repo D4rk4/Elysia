@@ -99,26 +99,23 @@ pub const fn ranges_overlap(start_a: u64, len_a: u64, start_b: u64, len_b: u64) 
 /// Checks whether a sorted or unsorted slice of extents contains any physical or logical overlap.
 #[must_use]
 pub fn has_any_overlap(extents: &[Extent]) -> bool {
-    let mut i = 0;
-    while i < extents.len() {
-        let mut j = i + 1;
-        while j < extents.len() {
-            if ranges_overlap(
-                extents[i].start_off,
-                extents[i].block_count as u64,
-                extents[j].start_off,
-                extents[j].block_count as u64,
-            ) || ranges_overlap(
-                extents[i].start_block,
-                extents[i].block_count as u64,
-                extents[j].start_block,
-                extents[j].block_count as u64,
-            ) {
+    if extents.len() < 2 {
+        return false;
+    }
+    let mut ranges = Vec::with_capacity(extents.len());
+    for physical in [false, true] {
+        ranges.clear();
+        for e in extents.iter().filter(|e| e.block_count != 0) {
+            let start = if physical { e.start_block } else { e.start_off };
+            let Some(end) = start.checked_add(u64::from(e.block_count)) else {
                 return true;
-            }
-            j += 1;
+            };
+            ranges.push((start, end));
         }
-        i += 1;
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|p| p[0].1 > p[1].0) {
+            return true;
+        }
     }
     false
 }

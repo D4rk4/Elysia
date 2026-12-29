@@ -316,13 +316,17 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         Ok(inv)
     }
-    pub(super) fn check_shared(&self) -> Result<()> {
+    pub(super) fn metadata_blocks(&self, ag: &AgState) -> Result<BTreeSet<u32>> {
+        Ok(self.inventory(ag)?.blocks)
+    }
+    pub(super) fn check_ownership(&self) -> Result<()> {
         if self.sb.blocksize != 4096 || self.sb.inodesize != 512 {
             return Err(XfsError::UnsupportedVersion);
         }
         let owners = self.ownership()?;
         for ag in &self.ags {
             let inv = self.inventory(ag)?;
+            owners.check_reserved(ag, self.ag_log(ag), &inv.blocks)?;
             if self.shared_enabled() && owners.refcounts(self.agblklog, ag)? != inv.refs {
                 return Err(XfsError::ConservationViolation);
             }

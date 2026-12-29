@@ -139,10 +139,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     }
                     let ino = (base << 3) + u64::from(r.startino + bit);
                     let di = self.read_inode(ino)?;
-                    if di.realtime || di.mode == 0 {
+                    if di.mode == 0 || di.shared && !self.shared_enabled() {
                         return Err(XfsError::UnsupportedVersion);
                     }
-                    if di.format == 0 {
+                    if di.format == 0 || di.realtime {
+                        if let Some(e) = di.attr_mapping()? {
+                            o.add(shift, e, ino, ATTR, false)?;
+                        }
                         continue;
                     }
                     for e in self.load_data_extents(&di)? {
@@ -201,6 +204,43 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
 }
 
 impl Owners {
+    // Reject metadata, free and journal blocks claimed by an inode. Check
+    // disjointness of the reserved intervals themselves before binary search.
+    pub(super) fn check_reserved(
+        &self,
+        ag: &AgState,
+        log: Option<(u32, u32)>,
+        nodes: &alloc::collections::BTreeSet<u32>,
+    ) -> Result<()> {
+        let mut reserved = ag.free_tree.runs().to_vec();
+        reserved.push((0, 1));
+        reserved.extend(
+            nodes
+                .iter()
+                .chain(&ag.fl_blocks)
+                .map(|&b| (u64::from(b), 1)),
+        );
+        if let Some((b, n)) = log {
+            reserved.push((u64::from(b), u64::from(n)));
+        }
+        reserved.sort_unstable();
+        let mut end = 0;
+        for &(start, n) in &reserved {
+            if start < end || start + n > u64::from(ag.length) {
+                return Err(XfsError::ExtentOverlap);
+            }
+            end = start + n;
+        }
+        for r in &self.maps[ag.seqno as usize] {
+            let start = u64::from(r.start);
+            let stop = start + u64::from(r.len);
+            let idx = reserved.partition_point(|&(b, n)| b + n <= start);
+            if stop > u64::from(ag.length) || reserved.get(idx).is_some_and(|&(b, _)| b < stop) {
+                return Err(XfsError::ExtentOverlap);
+            }
+        }
+        Ok(())
+    }
     // One owner for every block in each AG btree, including the rmap
     // tree itself. Active entries on the AGFL still belong to OWN_AG.
     pub(super) fn reverse(
@@ -285,13 +325,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             if block == 0
                 || count == 0
                 || block + count > u64::from(ag.length)
-                || ag.bnolevel != 1
-                || ag.cntlevel != 1
-                || ag.inobt_level != 1
-                || ag.finobt_level > 1
                 || (self.logstart != 0
                     && ranges_overlap(start, count, self.logstart, u64::from(self.sb.logblocks)))
-                || [ag.bnoroot, ag.cntroot, ag.inobt_root, ag.finobt_root]
+                || self
+                    .metadata_blocks(ag)?
                     .iter()
                     .chain(&ag.fl_blocks)
                     .any(|&b| ranges_overlap(block, count, u64::from(b), 1))

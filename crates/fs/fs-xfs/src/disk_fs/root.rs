@@ -18,7 +18,7 @@ pub struct Edit<'a, D: XfsBlockDevice> {
 
 impl<D: XfsBlockDevice> RootVolume<D> {
     /// Mount a classic native v5 image. Check all supported geometry before
-    /// checkpointing recoverable transactions. Refuse deferred operations.
+    /// checkpointing recoverable transactions. Finish supported extent frees.
     pub fn mount(dev: D) -> Result<Self> {
         let mut fs = DiskXfs::mount(dev)?;
         let orphans = fs.check_profile()?;
@@ -272,7 +272,27 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 return Err(XfsError::UnsupportedVersion);
             }
             let mut agi = [0; 512];
+            let mut agf = [0; 512];
+            let mut agfl = [0; 512];
+            self.dev.read_bytes(base + 512, &mut agf)?;
             self.dev.read_bytes(base + 1024, &mut agi)?;
+            self.dev.read_bytes(base + 1536, &mut agfl)?;
+            let remaining = sb
+                .dblocks
+                .checked_sub(base / 4096)
+                .ok_or(XfsError::InvalidGeometry)?;
+            if remaining.min(u64::from(sb.agblocks)) != u64::from(ag.length)
+                || read_be_u32(&agi, 12) != ag.length
+                || agi[296..312] != self.meta_uuid
+                || agf[64..80] != self.meta_uuid
+                || agfl[8..24] != self.meta_uuid
+                || read_be_u32(&agf, 52) as u64 != ag.free_tree.free_blocks()
+                || ag.flfirst >= 119
+                || ag.fllast >= 119
+                || (ag.flcount > 0 && (ag.flfirst + ag.flcount - 1) % 119 != ag.fllast)
+            {
+                return Err(XfsError::InvalidGeometry);
+            }
             for bucket in 0..64 {
                 let mut next = read_be_u32(&agi, 40 + 4 * bucket);
                 while next != NULLAGINO {
@@ -522,9 +542,6 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     pub fn grow(&mut self, blocks: u64) -> Result<()> {
         self.transaction(|edit| {
             let fs = &mut edit.fs;
-            if fs.rmap_enabled() || fs.shared_enabled() {
-                return Err(XfsError::UnsupportedVersion);
-            }
             let old = fs.sb.dblocks;
             let width = u64::from(fs.sb.agblocks);
             if blocks <= old
@@ -546,7 +563,23 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                 fs.sb.fdblocks += extra;
             }
             for seqno in fs.sb.agcount..count {
-                let first = 4 + u32::from(fs.has_finobt);
+                let map_root = 4 + u32::from(fs.has_finobt);
+                let ref_root = map_root + u32::from(fs.rmap_enabled());
+                let first = ref_root + u32::from(fs.shared_enabled());
+                if width <= u64::from(first + 4) {
+                    return Err(XfsError::InvalidGeometry);
+                }
+                if fs.rmap_enabled() || fs.shared_enabled() {
+                    let mut agf = [0; 512];
+                    if fs.rmap_enabled() {
+                        agf[24..28].copy_from_slice(&map_root.to_be_bytes());
+                    }
+                    if fs.shared_enabled() {
+                        agf[88..92].copy_from_slice(&ref_root.to_be_bytes());
+                    }
+                    fs.dev
+                        .write_bytes(u64::from(seqno) * width * 4096 + 512, &agf)?;
+                }
                 fs.ags.push(AgState {
                     seqno,
                     length: fs.sb.agblocks,
@@ -582,8 +615,8 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         })
     }
 
-    /// Recompute primary summary counters from verified AG trees, on an
-    /// offline copy. No attempt is made to reconstruct damaged tree nodes.
+    /// Repair primary summary counters and bad secondary superblock CRCs on
+    /// an offline copy. Requires a valid primary, clean log and valid AG trees.
     pub fn repair_counters(dev: D) -> Result<D> {
         let mut fs = DiskXfs::mount(dev)?;
         fs.sb.icount = fs.ags.iter().map(|a| u64::from(a.icount)).sum();
@@ -593,12 +626,34 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             .iter()
             .map(|a| a.free_tree.free_blocks() + u64::from(a.flcount) + u64::from(a.btreeblks))
             .sum();
+        if fs.sb.blocksize != 4096 || fs.sb.sectsize != 512 {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
+        fs.persist_superblocks()?;
+        // Never replace a foreign secondary. A damaged checksum with
+        // matching UUID, AG geometry and log location can be reconstructed
+        // from the verified primary. All writes remain staged until checked.
+        for ag in fs.ags.iter().skip(1) {
+            let address = u64::from(ag.seqno) * u64::from(fs.sb.agblocks) * 4096;
+            let mut raw = [0; 512];
+            fs.dev.read_bytes(address, &mut raw)?;
+            if raw[0..16] != fs.sb_raw[0..16]
+                || raw[32..56] != fs.sb_raw[32..56]
+                || raw[84..92] != fs.sb_raw[84..92]
+                || raw[96..100] != fs.sb_raw[96..100]
+                || raw[102..108] != fs.sb_raw[102..108]
+            {
+                return Err(XfsError::InvalidGeometry);
+            }
+            if !xfs_check_crc(&raw, XFS_SB_CRC_OFFSET) {
+                fs.dev.write_bytes(address, &fs.sb_raw)?;
+            }
+        }
         if !fs.check_profile()?.is_empty() {
             return Err(XfsError::UnsupportedVersion);
         }
         fs.dev.inner.flush()?;
-        fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
-        fs.persist_superblocks()?;
         fs.dev.batch.take().unwrap().finish(&mut fs.dev.inner)?;
         Ok(fs.into_device())
     }
