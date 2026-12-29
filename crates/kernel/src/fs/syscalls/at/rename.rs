@@ -2,9 +2,8 @@ use core::ffi::c_char;
 
 use elysia_lib::{
     error::{FsError, KernelError, Result},
-    fs::{FileType, attr::FilePermissions, path::Path},
+    fs::{FileType, attr::check_rename_access, path::Path},
     memory::address::TUA,
-    proc::caps::CapabilitiesFlags,
 };
 
 use crate::{
@@ -104,19 +103,15 @@ pub async fn sys_renameat2(
         };
 
         let creds = task.creds.lock_save_irq();
-
-        if (old_attr.permissions.contains(FilePermissions::S_ISVTX)
-            && old_attr.uid != creds.euid()
-            && old_parent_attr.uid != creds.euid())
-            || new_parent_attr.uid != creds.euid()
-        {
-            creds.caps().check_capable(CapabilitiesFlags::CAP_FOWNER)?;
-        } else if let Some(new_attr) = new_attr
-            && new_attr.permissions.contains(FilePermissions::S_ISVTX)
-            && new_attr.uid != creds.euid()
-        {
-            creds.caps().check_capable(CapabilitiesFlags::CAP_FOWNER)?;
-        }
+        check_rename_access(
+            &old_parent_attr,
+            &old_attr,
+            &new_parent_attr,
+            new_attr.as_ref(),
+            creds.euid(),
+            creds.egid(),
+            creds.caps(),
+        )?;
     }
 
     if exchange {
