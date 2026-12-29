@@ -127,6 +127,11 @@ fn main() {
                 Ok(i)
             })
             .expect("create shared source");
+        let original = v.view().unwrap().getattr(file).unwrap();
+        assert_eq!(
+            (original.mtime_sec, original.mtime_nsec),
+            (2_500_000_000, 123_456_789)
+        );
         let copy = v
             .transaction(|e| e.reflink(file, r, "clone", 0o600))
             .expect("reflink");

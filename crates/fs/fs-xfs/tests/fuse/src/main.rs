@@ -45,8 +45,17 @@ fn seconds(n: i64) -> SystemTime {
     }
 }
 fn stamp(t: SystemTime) -> (i64, u32) {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    (d.as_secs() as i64, d.subsec_nanos())
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let ns = d.subsec_nanos();
+            (
+                -(d.as_secs() as i64) - i64::from(ns != 0),
+                if ns == 0 { 0 } else { 1_000_000_000 - ns },
+            )
+        }
+    }
 }
 fn when(t: TimeOrNow) -> (i64, u32) {
     stamp(match t {
@@ -95,9 +104,9 @@ impl Mount {
             ino: self.node(i),
             size: a.size,
             blocks: a.nblocks * 8,
-            atime: seconds(a.atime_sec),
-            mtime: seconds(a.mtime_sec),
-            ctime: seconds(a.ctime_sec),
+            atime: seconds(a.atime_sec) + Duration::from_nanos(u64::from(a.atime_nsec)),
+            mtime: seconds(a.mtime_sec) + Duration::from_nanos(u64::from(a.mtime_nsec)),
+            ctime: seconds(a.ctime_sec) + Duration::from_nanos(u64::from(a.ctime_nsec)),
             crtime: UNIX_EPOCH,
             kind: kind(a.ftype),
             perm: a.mode & 0o7777,
@@ -264,7 +273,8 @@ impl Filesystem for Mount {
                 let a = v.getattr(ino)?;
                 let now = stamp(SystemTime::now());
                 if self.strict
-                    || a.atime_sec <= a.mtime_sec.max(a.ctime_sec)
+                    || (a.atime_sec, a.atime_nsec)
+                        <= (a.mtime_sec, a.mtime_nsec).max((a.ctime_sec, a.ctime_nsec))
                     || now.0.saturating_sub(a.atime_sec) >= 86400
                 {
                     self.v
@@ -285,7 +295,7 @@ impl Filesystem for Mount {
         _: u64,
         off: i64,
         data: &[u8],
-        _: u32,
+        write_flags: u32,
         _: i32,
         _: Option<u64>,
         r: ReplyWrite,
@@ -296,8 +306,12 @@ impl Filesystem for Mount {
         }
         let x = self.v.transaction(|e| {
             let n = e.write(i, off as u64, data)?;
-            let t = Some(stamp(SystemTime::now()));
-            e.set_times(i, None, t, t)?;
+            // Cached writes carry data. Linux sends the original mtime and
+            // ctime via setattr, independently of writeback scheduling.
+            if write_flags & fuser::consts::FUSE_WRITE_CACHE == 0 {
+                let t = Some(stamp(SystemTime::now()));
+                e.set_times(i, None, t, t)?;
+            }
             Ok(n)
         });
         match x {

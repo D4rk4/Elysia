@@ -143,3 +143,31 @@ fn internal_nodes_use_full_key_area_and_checked_height() {
         }
     }
 }
+
+#[test]
+fn distinct_inode_records_and_empty_extent_list() {
+    let mut i = InobtRec {
+        startino: 64,
+        holemask: 0x00ff,
+        count: 32,
+        freecount: 0,
+        free_bitmap: 0xffffffff,
+    };
+    assert_eq!(i.alloc_one(), None);
+    assert!(!i.is_allocated(77));
+    assert!(i.is_allocated(96));
+    let j = InobtRec {
+        startino: 128,
+        holemask: 0,
+        count: 64,
+        freecount: 64,
+        free_bitmap: u64::MAX,
+    };
+    let raw = encode_inobt_leaf(88, XFS_IBT_CRC_MAGIC, 8, 2, UUID, 3, &[i, j]).unwrap();
+    assert_eq!(
+        decode_inobt_leaf(&raw, XFS_IBT_CRC_MAGIC, 3, &UUID).unwrap(),
+        [i, j]
+    );
+    let raw = encode_bmbt_leaf(72, 512, 1, UUID, 67, &[]).unwrap();
+    assert_eq!(decode_bmbt_leaf(&raw, 67, &UUID), Ok(Vec::new()));
+}

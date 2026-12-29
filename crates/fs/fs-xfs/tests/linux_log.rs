@@ -792,6 +792,10 @@ fn rootfs_link_rename_delete_and_set_times() {
         (attr.ino, attr.nlink, attr.atime_sec, attr.mtime_sec),
         (a, 1, -2, 1000)
     );
+    assert_eq!(
+        (attr.atime_nsec, attr.mtime_nsec, attr.ctime_nsec),
+        (1, 123, 0)
+    );
     assert_eq!(fs.read(ino, 0, 9).unwrap(), b"busy");
 }
 

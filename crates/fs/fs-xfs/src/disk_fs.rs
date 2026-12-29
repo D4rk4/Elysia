@@ -96,10 +96,16 @@ pub struct DiskInodeAttr {
     pub ftype: FileType,
     /// Access timestamp seconds.
     pub atime_sec: i64,
+    /// Nanosecond fraction of the access timestamp.
+    pub atime_nsec: u32,
     /// Modification timestamp seconds.
     pub mtime_sec: i64,
+    /// Nanosecond fraction of the modification timestamp.
+    pub mtime_nsec: u32,
     /// Status-change timestamp seconds.
     pub ctime_sec: i64,
+    /// Nanosecond fraction of the status change timestamp.
+    pub ctime_nsec: u32,
 }
 
 /// Filesystem-level statistics returned by `statfs`.
@@ -165,8 +171,11 @@ struct RawDinode {
     forkoff: u8, // in 8-byte units; 0 means no attr fork
     aformat: u8,
     atime_sec: i64,
+    atime_nsec: u32,
     mtime_sec: i64,
+    mtime_nsec: u32,
     ctime_sec: i64,
+    ctime_nsec: u32,
     dfork: Vec<u8>,
     afork: Vec<u8>,
 }
@@ -219,8 +228,11 @@ impl RawDinode {
         buf[12..16].copy_from_slice(&self.gid.to_be_bytes());
         buf[16..20].copy_from_slice(&self.nlink.to_be_bytes());
         buf[32..36].copy_from_slice(&(self.atime_sec as i32).to_be_bytes());
+        buf[36..40].copy_from_slice(&self.atime_nsec.to_be_bytes());
         buf[40..44].copy_from_slice(&(self.mtime_sec as i32).to_be_bytes());
+        buf[44..48].copy_from_slice(&self.mtime_nsec.to_be_bytes());
         buf[48..52].copy_from_slice(&(self.ctime_sec as i32).to_be_bytes());
+        buf[52..56].copy_from_slice(&self.ctime_nsec.to_be_bytes());
         buf[56..64].copy_from_slice(&self.size.to_be_bytes());
         buf[64..72].copy_from_slice(&self.nblocks.to_be_bytes());
         buf[76..80].copy_from_slice(&self.nextents.to_be_bytes());
@@ -276,6 +288,18 @@ impl RawDinode {
         } else {
             buf[DINODE_V3_DFORK_OFF + d_len..].to_vec()
         };
+        let fraction = |off| {
+            let ns = if read_be_u64(buf, 120) & 8 != 0 {
+                (read_be_u64(buf, off) % 1_000_000_000) as u32
+            } else {
+                read_be_u32(buf, off + 4)
+            };
+            if ns >= 1_000_000_000 {
+                Err(XfsError::InvalidGeometry)
+            } else {
+                Ok(ns)
+            }
+        };
         let timestamp = |off| {
             if read_be_u64(buf, 120) & (1 << 3) != 0 {
                 (read_be_u64(buf, off) / 1_000_000_000) as i64 - (1i64 << 31)
@@ -307,8 +331,11 @@ impl RawDinode {
             forkoff,
             aformat: buf[83],
             atime_sec: timestamp(32),
+            atime_nsec: fraction(32)?,
             mtime_sec: timestamp(40),
+            mtime_nsec: fraction(40)?,
             ctime_sec: timestamp(48),
+            ctime_nsec: fraction(48)?,
             dfork,
             afork,
         })
@@ -584,8 +611,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             forkoff: 0,
             aformat: 0,
             atime_sec: 0,
+            atime_nsec: 0,
             mtime_sec: 0,
+            mtime_nsec: 0,
             ctime_sec: 0,
+            ctime_nsec: 0,
             dfork: root_dfork,
             afork: Vec::new(),
         };
@@ -974,8 +1004,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             nblocks: di.nblocks,
             ftype: di.ftype(),
             atime_sec: di.atime_sec,
+            atime_nsec: di.atime_nsec,
             mtime_sec: di.mtime_sec,
+            mtime_nsec: di.mtime_nsec,
             ctime_sec: di.ctime_sec,
+            ctime_nsec: di.ctime_nsec,
         })
     }
 
@@ -1149,8 +1182,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             forkoff: 0,
             aformat: 2, // XFS_DINODE_FMT_EXTENTS (default empty attr fork)
             atime_sec: 0,
+            atime_nsec: 0,
             mtime_sec: 0,
+            mtime_nsec: 0,
             ctime_sec: 0,
+            ctime_nsec: 0,
             dfork,
             afork: Vec::new(),
         };
