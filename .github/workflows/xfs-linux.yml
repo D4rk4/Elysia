@@ -1,0 +1,29 @@
+name: XFS Linux round trip
+on:
+  push:
+    branches: [xfs-linux-log-recovery]
+    paths:
+      - 'crates/fs/fs-xfs/**'
+      - '.github/workflows/xfs-linux.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  xfs:
+    if: github.repository == 'D4rk4/Elysia'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/fs/fs-xfs
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xfsprogs
+          sudo modprobe xfs
+          mkdir -p "$RUNNER_TEMP/xfs"
+          cp -R crates/fs/fs-xfs/. "$RUNNER_TEMP/xfs/"
+          cd "$RUNNER_TEMP/xfs"
+          cargo test --offline --all-targets
+          sudo env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELYSIA_XFS_LINUX_TEST=1 bash tests/linux_recovery.sh
