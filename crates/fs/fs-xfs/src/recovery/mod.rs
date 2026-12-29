@@ -9,6 +9,7 @@ use crate::{
 mod log;
 mod replay;
 mod write;
+pub(crate) use replay::{Action, Pending};
 pub(crate) use write::Batch;
 
 type Result<T> = core::result::Result<T, XfsError>;
@@ -26,20 +27,17 @@ impl<D: XfsBlockDevice + ?Sized> BlockRead for &D {
 }
 
 mod be {
+    pub(super) fn bytes<const N: usize>(b: &[u8], p: usize) -> Option<[u8; N]> {
+        b.get(p..)?.first_chunk().copied()
+    }
     pub(super) fn u16_at(b: &[u8], p: usize) -> Option<u16> {
-        Some(u16::from_be_bytes(
-            b.get(p..p.checked_add(2)?)?.try_into().ok()?,
-        ))
+        bytes(b, p).map(u16::from_be_bytes)
     }
     pub(super) fn u32_at(b: &[u8], p: usize) -> Option<u32> {
-        Some(u32::from_be_bytes(
-            b.get(p..p.checked_add(4)?)?.try_into().ok()?,
-        ))
+        bytes(b, p).map(u32::from_be_bytes)
     }
     pub(super) fn u64_at(b: &[u8], p: usize) -> Option<u64> {
-        Some(u64::from_be_bytes(
-            b.get(p..p.checked_add(8)?)?.try_into().ok()?,
-        ))
+        bytes(b, p).map(u64::from_be_bytes)
     }
 }
 
@@ -110,17 +108,30 @@ impl Superblock {
 pub(crate) struct View<D> {
     pub(crate) inner: D,
     overlay: replay::Overlay,
+    prepared: Option<(write::Cursor, bool, replay::Deferred)>,
     pub(crate) native: bool,
     pub(crate) batch: Option<Batch>,
 }
 
 impl<D: XfsBlockDevice> View<D> {
-    pub(crate) fn begin(
-        &mut self,
+    /// Identify committed intents before checking the pre-recovery trees.
+    /// No home blocks or log records are written until validation succeeds.
+    pub(crate) fn prepare_recovery(&mut self, disk: DiskSuperblock, raw: &[u8; 512]) -> Result<()> {
+        self.prepared = Some(self.scan_log(disk, raw)?);
+        Ok(())
+    }
+
+    pub(crate) fn pending(&self) -> &[Pending] {
+        self.prepared
+            .as_ref()
+            .map_or(&[], |(_, _, work)| &work.ranges)
+    }
+
+    fn scan_log(
+        &self,
         disk: DiskSuperblock,
         raw: &[u8; 512],
-        recover: bool,
-    ) -> Result<Batch> {
+    ) -> Result<(write::Cursor, bool, replay::Deferred)> {
         if !self.native || self.batch.is_some() {
             return Err(XfsError::UnsupportedVersion);
         }
@@ -133,14 +144,31 @@ impl<D: XfsBlockDevice> View<D> {
             inopblog: raw[123],
             log_incompat: read_be_u32(raw, 220),
         };
-        let base = sb.fsblock_byte_offset(sb.logstart);
-        let (mut pos, clean, work) =
-            log::cursor(&mut self.inner.external_log().unwrap_or(&self.inner), &sb)?;
+        log::cursor(&mut self.inner.external_log().unwrap_or(&self.inner), &sb)
+    }
+
+    pub(crate) fn begin(
+        &mut self,
+        disk: DiskSuperblock,
+        raw: &[u8; 512],
+        recover: bool,
+    ) -> Result<Batch> {
+        let (mut pos, clean, work) = match (self.prepared.take(), recover) {
+            (Some(plan), true) => plan,
+            (None, false) => self.scan_log(disk, raw)?,
+            _ => return Err(XfsError::InvalidLogRecord),
+        };
+        let base = fsbno_to_byte(
+            read_be_u64(raw, 48),
+            raw[124],
+            disk.agblocks,
+            u64::from(disk.blocksize),
+        )?;
         if !clean {
             if !recover {
                 return Err(XfsError::InvalidLogRecord);
             }
-            let marker = pos.clean(sb.uuid)?;
+            let marker = pos.clean(disk.uuid)?;
             let end = base + u64::from(pos.capacity) * 512;
             if base != 0
                 && self
@@ -155,9 +183,9 @@ impl<D: XfsBlockDevice> View<D> {
                 self.inner.write_bytes(s * 512, &bytes[..])?;
             }
             self.inner.flush()?;
-            if !work.ranges.is_empty() {
+            if !work.is_empty() {
                 self.overlay = replay::Overlay::default();
-                let mut batch = Batch::resume(base, sb.uuid, pos);
+                let mut batch = Batch::resume(base, disk.uuid, pos);
                 batch.deferred = work;
                 return Ok(batch);
             }
@@ -169,7 +197,7 @@ impl<D: XfsBlockDevice> View<D> {
         if self.replayed_sectors() != 0 {
             return Err(XfsError::InvalidLogRecord);
         }
-        Ok(Batch::resume(base, sb.uuid, pos))
+        Ok(Batch::resume(base, disk.uuid, pos))
     }
     pub(crate) fn write_data(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         if let Some(batch) = &mut self.batch {
@@ -182,6 +210,7 @@ impl<D: XfsBlockDevice> View<D> {
             inner,
             overlay: replay::Overlay::default(),
             native: false,
+            prepared: None,
             batch: None,
         }
     }
@@ -283,6 +312,7 @@ impl<D: XfsBlockDevice> View<D> {
             inner,
             overlay,
             native: true,
+            prepared: None,
             batch: None,
         })
     }

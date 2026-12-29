@@ -324,10 +324,18 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if self.sb.blocksize != 4096 || self.sb.inodesize != 512 {
             return Err(XfsError::UnsupportedVersion);
         }
-        let owners = self.ownership()?;
+        let mut owners = self.ownership()?;
+        let mut pending = self.dev.pending();
         for ag in &self.ags {
             let inv = self.inventory(ag)?;
             owners.check_reserved(ag, self.ag_log(ag), &inv.blocks)?;
+            // Compare against the exact tree state *before* unfinished
+            // intents. At commit the preview is gone and checks are strict.
+            let n = pending.partition_point(|r| r.start >> self.agblklog == u64::from(ag.seqno));
+            if n > 0 {
+                owners.check_deferred(self, ag, &inv.blocks, &pending[..n])?;
+                pending = &pending[n..];
+            }
             if self.shared_enabled() && owners.refcounts(self.agblklog, ag)? != inv.refs {
                 return Err(XfsError::ConservationViolation);
             }
@@ -336,6 +344,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             {
                 return Err(XfsError::ConservationViolation);
             }
+        }
+        if !pending.is_empty() {
+            return Err(XfsError::InvalidLogRecord);
         }
         Ok(())
     }

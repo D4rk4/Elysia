@@ -8,6 +8,7 @@ type Result<T> = core::result::Result<T, XfsError>;
 pub struct RootVolume<D: XfsBlockDevice> {
     fs: Option<DiskXfs<D>>,
     pins: BTreeMap<u64, u32>,
+    staging_limit: usize,
 }
 
 /// Scoped transaction. Even an ignored mutation error aborts the transaction.
@@ -21,10 +22,11 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     /// checkpointing recoverable transactions. Finish supported extent frees.
     pub fn mount(dev: D) -> Result<Self> {
         let mut fs = DiskXfs::mount(dev)?;
+        fs.dev.prepare_recovery(fs.sb, &fs.sb_raw)?;
         let orphans = fs.check_profile()?;
         fs.dev.inner.flush()?;
         let recovery = fs.dev.begin(fs.sb, &fs.sb_raw, true)?;
-        let complete = !recovery.deferred.ranges.is_empty();
+        let complete = !recovery.deferred.is_empty();
         if complete {
             fs.dev.batch = Some(recovery);
         }
@@ -32,6 +34,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         let mut v = Self {
             fs: Some(fs),
             pins: BTreeMap::new(),
+            staging_limit: 64 * 1024 * 1024,
         };
         if complete || !orphans.is_empty() {
             v.transaction(|edit| {
@@ -55,15 +58,21 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     pub fn is_shutdown(&self) -> bool {
         self.fs.is_none()
     }
+    /// Set the byte budget for staged data and metadata. The default is
+    /// 64 MiB. The journal must also have room for the metadata transaction.
+    pub fn set_staging_limit(&mut self, bytes: usize) {
+        self.staging_limit = bytes;
+    }
     /// Commit all changes atomically. No home data is overwritten before
     /// commit. Failed edits and preflight errors submit no writes.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Edit<'_, D>) -> Result<T>) -> Result<T> {
         let mut fs = self.fs.take().ok_or(XfsError::InvalidLogRecord)?;
-        let backup = (fs.sb, fs.sb_raw, fs.ags.clone());
+        let backup = (fs.sb, fs.sb_raw, fs.ags.len());
         let build = (|| {
             if fs.dev.batch.is_none() {
                 fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
             }
+            fs.dev.batch.as_mut().unwrap().limit = self.staging_limit;
             fs.dev.batch.as_mut().unwrap().pinned = self.pins.keys().copied().collect();
             let usage = fs.usage()?;
             let mut edit = Edit {
@@ -76,33 +85,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             }
             if fs.dirty {
                 fs.apply_quotas(usage)?;
-                let released = core::mem::take(&mut fs.dev.batch.as_mut().unwrap().freed);
-                let owners = if fs.shared_enabled() || fs.rmap_enabled() {
-                    Some(fs.ownership()?)
-                } else {
-                    None
-                };
-                let released = if let Some(ref o) = owners {
-                    o.released(released)?
-                } else {
-                    released
-                };
-                for (block, count) in released {
-                    fs.release_blocks(block, count)?;
-                }
-                for n in 0..fs.ags.len() {
-                    fs.repack_ag(n, owners.as_ref())?;
-                    fs.persist_ag(n)?;
-                }
-                fs.persist_superblocks()?;
-                fs.fsck_invariants()?;
-                if fs.sb.dblocks > backup.0.dblocks {
-                    fs.dev
-                        .batch
-                        .as_mut()
-                        .unwrap()
-                        .prepare_growth(backup.0.dblocks * 4096);
-                }
+                fs.prepare_commit(&backup.0)?;
                 fs.dev.batch.as_ref().unwrap().check_space()?;
             }
             Ok(value)
@@ -116,11 +99,17 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                         .finish(&mut fs.dev.inner)?;
                     fs.dirty = false;
                 }
+                fs.undo.clear();
                 self.fs = Some(fs);
                 Ok(value)
             }
             Err(err) => {
-                (fs.sb, fs.sb_raw, fs.ags) = backup;
+                fs.sb = backup.0;
+                fs.sb_raw = backup.1;
+                for (idx, ag) in core::mem::take(&mut fs.undo) {
+                    fs.ags[idx] = ag;
+                }
+                fs.ags.truncate(backup.2);
                 fs.dirty = false;
                 self.fs = Some(fs);
                 Err(err)
@@ -254,7 +243,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             || self.features_log_incompat != 0
             || self.sb_raw[192] != 0
             || read_be_u32(&self.sb_raw, 196) > 1
-            || !matches!(read_be_u16(&self.sb_raw, 176), 0 | 5 | 7)
+            || !self.supported_quota_flags()
             || self.sb_raw[126] != 0
             || sb.agblocks % 4 != 0
         {
@@ -360,7 +349,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     fn check_user_inode(&self, ino: u64) -> Result<()> {
         self.validate_inode(ino, self.pinned(ino))
     }
-    fn validate_inode(&self, ino: u64, orphan: bool) -> Result<()> {
+    pub(super) fn validate_inode(&self, ino: u64, orphan: bool) -> Result<()> {
         if [64, 72, 160, 168, 232]
             .iter()
             .any(|&o| read_be_u64(&self.sb_raw, o) == ino)
@@ -456,6 +445,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     free.free(aligned + 8, s + n - aligned - 8)?;
                 }
             }
+            self.touch_ag(idx);
             self.ags[idx].free_tree = free;
             self.sb.fdblocks = self
                 .sb
@@ -571,6 +561,12 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             if count - fs.sb.agcount > 128 {
                 return Err(XfsError::NoSpace);
             }
+            fs.touch_ag(
+                fs.ags
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(XfsError::InvalidGeometry)?,
+            );
             let last = fs.ags.last_mut().ok_or(XfsError::InvalidGeometry)?;
             if last.length < fs.sb.agblocks {
                 let extra = width - u64::from(last.length);
@@ -806,7 +802,9 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                 return Err(XfsError::UnsupportedVersion);
             }
             let mut freed = Vec::new();
-            for ag in &mut fs.ags {
+            for idx in 0..fs.ags.len() {
+                fs.touch_ag(idx);
+                let ag = &mut fs.ags[idx];
                 for rec in &mut ag.inobt_recs {
                     if rec.holemask != 0 {
                         continue;
@@ -849,5 +847,133 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             fs.dirty = !freed.is_empty();
             Ok(freed.len())
         })
+    }
+}
+
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    // Keep an undo entry on the first change, not a deep copy of every
+    // allocation and inode tree for every transaction.
+    pub(super) fn touch_ag(&mut self, idx: usize) {
+        if self.ongoing() {
+            self.undo
+                .entry(idx)
+                .or_insert_with(|| self.ags[idx].clone());
+        }
+    }
+
+    fn prepare_commit(&mut self, old: &Superblock) -> Result<()> {
+        let released = core::mem::take(&mut self.dev.batch.as_mut().unwrap().freed);
+        let shared = self.shared_enabled() || self.rmap_enabled();
+        let owners = shared.then(|| self.ownership()).transpose()?;
+        let released = match &owners {
+            Some(o) => o.released(released)?,
+            None => released,
+        };
+        for (start, n) in released {
+            self.release_blocks(start, n)?;
+        }
+        let growth = self.sb.dblocks > old.dblocks;
+        // A reflink can change every reference count without allocating a
+        // new data block. Include all ownership trees for those profiles.
+        let groups: Vec<_> = if shared || growth {
+            (0..self.ags.len()).collect()
+        } else {
+            self.undo.keys().copied().collect()
+        };
+        for idx in groups {
+            self.touch_ag(idx);
+            self.repack_ag(idx, owners.as_ref())?;
+            self.persist_ag(idx)?;
+        }
+        self.persist_superblocks()?;
+        if shared
+            || growth
+            || self.dev.inner.realtime().is_some()
+            || read_be_u16(&self.sb_raw, 176) != 0
+        {
+            self.fsck_invariants()?;
+        } else {
+            self.check_changed_groups(old)?;
+        }
+        if growth {
+            self.dev
+                .batch
+                .as_mut()
+                .unwrap()
+                .prepare_growth(old.dblocks * 4096);
+        }
+        Ok(())
+    }
+
+    fn check_changed_groups(&self, old: &Superblock) -> Result<()> {
+        let mut counters = [old.fdblocks, old.icount, old.ifree];
+        for (&idx, prev) in &self.undo {
+            let ag = &self.ags[idx];
+            let counts = |a: &AgState| {
+                [
+                    a.free_tree.free_blocks() + u64::from(a.flcount) + u64::from(a.btreeblks),
+                    u64::from(a.icount),
+                    u64::from(a.ifree),
+                ]
+            };
+            for ((total, prior), current) in counters.iter_mut().zip(counts(prev)).zip(counts(ag)) {
+                *total = total
+                    .checked_sub(prior)
+                    .and_then(|v| v.checked_add(current))
+                    .ok_or(XfsError::ConservationViolation)?;
+            }
+            self.validate_allocation(idx)?;
+        }
+        if counters != [self.sb.fdblocks, self.sb.icount, self.sb.ifree] {
+            return Err(XfsError::ConservationViolation);
+        }
+        Ok(())
+    }
+    fn validate_allocation(&self, idx: usize) -> Result<()> {
+        let ag = &self.ags[idx];
+        let base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * 4096;
+        let mut reserved = self.metadata_blocks(ag)?;
+        reserved.extend(ag.fl_blocks.iter().copied());
+        let runs = ag.free_tree.runs();
+        for &(start, n) in runs {
+            if start == 0
+                || start + n > u64::from(ag.length)
+                || reserved
+                    .range(start as u32..(start + n) as u32)
+                    .next()
+                    .is_some()
+            {
+                return Err(XfsError::ExtentOverlap);
+            }
+            let fsb = (u64::from(ag.seqno) << self.agblklog) + start;
+            if self.logstart != 0
+                && crate::extent::ranges_overlap(
+                    fsb,
+                    n,
+                    self.logstart,
+                    u64::from(self.sb.logblocks),
+                )
+            {
+                return Err(XfsError::ExtentOverlap);
+            }
+        }
+        let reload = |root, magic| {
+            load_alloc_btree(
+                &self.dev,
+                base,
+                4096,
+                root,
+                magic,
+                ag.seqno,
+                &self.meta_uuid,
+            )
+        };
+        let recs = free_tree_to_recs(&ag.free_tree)?;
+        if reload(ag.bnoroot, XFS_ABTB_CRC_MAGIC)? != recs
+            || reload(ag.cntroot, XFS_ABTC_CRC_MAGIC)? != to_cntbt_order(&recs)
+        {
+            return Err(XfsError::ConservationViolation);
+        }
+        Ok(())
     }
 }

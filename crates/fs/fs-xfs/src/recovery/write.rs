@@ -65,7 +65,7 @@ impl Cursor {
     }
 }
 
-const STAGE_LIMIT: usize = 16 * 1024 * 1024;
+const BUILDER_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct Body {
@@ -130,7 +130,6 @@ fn buffer_type(data: &[u8]) -> Result<u16> {
         b"XDD3" => Ok(11),
         b"XDF3" => Ok(12),
         b"XFSB" => Ok(18),
-        _ if data.starts_with(b"DQ") => Ok(1),
         _ if data.starts_with(b"IN") => Ok(8),
         _ if data[8..10] == [0x3d, 0xf1] => Ok(13),
         _ if data[8..10] == [0x3d, 0xff] => Ok(14),
@@ -146,7 +145,12 @@ fn buffer_format(offset: u64, data: &[u8], kind: u16) -> Result<Vec<u8>> {
     let mut f = vec![0; 20 + 4 * words];
     f[0..2].copy_from_slice(&0x123cu16.to_le_bytes());
     f[2..4].copy_from_slice(&2u16.to_le_bytes());
-    f[4..6].copy_from_slice(&(kind << 11).to_le_bytes());
+    let flags = (kind << 11)
+        | match kind {
+            1..=3 => 1 << (kind + 1),
+            _ => 0,
+        };
+    f[4..6].copy_from_slice(&flags.to_le_bytes());
     f[6..8].copy_from_slice(&((data.len() / BB) as u16).to_le_bytes());
     f[8..16].copy_from_slice(&(offset / BB as u64).to_le_bytes());
     f[16..20].copy_from_slice(&(words as u32).to_le_bytes());
@@ -158,7 +162,7 @@ fn buffer_format(offset: u64, data: &[u8], kind: u16) -> Result<Vec<u8>> {
 
 pub(crate) struct Batch {
     rt: Option<(u64, Vec<u8>)>,
-    pub(crate) rt_metadata: BTreeMap<u64, u16>,
+    pub(crate) buffer_types: BTreeMap<u64, u16>,
     pub(crate) deferred: super::replay::Deferred,
     base: u64,
     length: u64,
@@ -166,6 +170,7 @@ pub(crate) struct Batch {
     meta: BTreeMap<u64, Vec<u8>>,
     data: BTreeMap<u64, Vec<u8>>,
     bytes: usize,
+    pub(crate) limit: usize,
     cursor: Cursor,
     pub(crate) reusable: bool,
     pub(crate) pinned: alloc::collections::BTreeSet<u64>,
@@ -212,6 +217,7 @@ impl Batch {
             capacity: u32::try_from(length / 512).map_err(|_| XfsError::Overflow)?,
         };
         let mut batch = Self::resume(base, uuid, cursor);
+        batch.limit = BUILDER_LIMIT;
         batch.reusable = false;
         Ok(batch)
     }
@@ -220,7 +226,7 @@ impl Batch {
             cursor,
             reusable: true,
             rt: None,
-            rt_metadata: BTreeMap::new(),
+            buffer_types: BTreeMap::new(),
             deferred: Default::default(),
             pinned: Default::default(),
             freed: Vec::new(),
@@ -230,6 +236,7 @@ impl Batch {
             meta: BTreeMap::new(),
             data: BTreeMap::new(),
             bytes: 0,
+            limit: 64 * 1024 * 1024,
         }
     }
 
@@ -271,7 +278,7 @@ impl Batch {
         }
         let map = if data { &mut self.data } else { &mut self.meta };
         if let alloc::collections::btree_map::Entry::Vacant(slot) = map.entry(base) {
-            if self.bytes + len > STAGE_LIMIT {
+            if len > self.limit.saturating_sub(self.bytes) {
                 return Err(XfsError::NoSpace);
             }
             let mut raw = vec![0; len];
@@ -314,7 +321,7 @@ impl Batch {
         body.op(0, &th);
         let mut bodies = Vec::new();
         for (&off, bytes) in &self.meta {
-            let kind = match self.rt_metadata.get(&off) {
+            let kind = match self.buffer_types.get(&off) {
                 Some(t) => *t,
                 None => buffer_type(bytes)?,
             };
@@ -360,7 +367,7 @@ impl Batch {
     }
     pub(crate) fn stage_rt(&mut self, off: u64, bytes: &[u8]) -> Result<()> {
         let n = bytes.len().next_multiple_of(4096);
-        if self.rt.is_some() || self.bytes + n > STAGE_LIMIT {
+        if self.rt.is_some() || n > self.limit.saturating_sub(self.bytes) {
             return Err(XfsError::NoSpace);
         }
         let mut data = vec![0; n];

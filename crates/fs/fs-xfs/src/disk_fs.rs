@@ -8,7 +8,7 @@ mod layout;
 mod owners;
 mod quota;
 mod realtime;
-pub use quota::UserQuota;
+pub use quota::{Quota, UserQuota};
 mod root;
 use crate::XfsError;
 use crate::ag::{XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC};
@@ -326,6 +326,7 @@ pub struct DiskXfs<D: XfsBlockDevice> {
     has_finobt: bool,
     read_only: bool,
     ags: Vec<AgState>,
+    undo: BTreeMap<usize, AgState>,
     xlog: Option<XlogRing>,
     /// Dirty metadata dirty flag (flushed on checkpoint / fsync).
     dirty: bool,
@@ -553,6 +554,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             has_finobt: false,
             read_only: false,
             ags,
+            undo: BTreeMap::new(),
             xlog,
             dirty: true,
         };
@@ -830,6 +832,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             has_finobt,
             read_only,
             ags,
+            undo: BTreeMap::new(),
             xlog,
             dirty: false,
         })
@@ -2033,6 +2036,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let off = self.ino_to_byte_offset(di.ino)?;
         let mut raw = di.encode(usize::from(self.sb.inodesize), self.meta_uuid)?;
         if self.ongoing() {
+            if di.nlink == 0 {
+                self.touch_ag(self.ino_to_ag(di.ino)?);
+            }
             let mut old = [0; 512];
             self.dev.read_bytes(off, &mut old)?;
             if old.starts_with(b"IN") {
@@ -2066,6 +2072,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let total = self.ags.len();
         for step in 0..total {
             let idx = (preferred_ag + step) % total;
+            if !self.ags[idx]
+                .free_tree
+                .runs()
+                .iter()
+                .any(|&(_, n)| n >= count)
+            {
+                continue;
+            }
+            self.touch_ag(idx);
             if let Ok(agblk) = self.ags[idx].free_tree.alloc(count) {
                 self.sb.fdblocks = self
                     .sb
@@ -2095,6 +2110,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if agno >= self.ags.len() {
             return Err(XfsError::InvalidGeometry);
         }
+        if count == 0
+            || agblk == 0
+            || agblk
+                .checked_add(count)
+                .is_none_or(|n| n > u64::from(self.ags[agno].length))
+        {
+            return Err(XfsError::InvalidGeometry);
+        }
+        self.touch_ag(agno);
         self.ags[agno].free_tree.free(agblk, count)?;
         self.sb.fdblocks = self
             .sb
@@ -2112,6 +2136,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let total = self.ags.len();
         for step in 0..total {
             let idx = (preferred_ag + step) % total;
+            if self.ags[idx].ifree == 0 {
+                continue;
+            }
+            self.touch_ag(idx);
             for rec in &mut self.ags[idx].inobt_recs {
                 if let Some(agino) = rec.alloc_one() {
                     self.ags[idx].ifree = self.ags[idx].ifree.saturating_sub(1);
@@ -2177,6 +2205,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let shift = u32::from(self.agblklog) + u32::from(self.inopblog);
         let agino = (ino & ((1u64 << shift) - 1)) as u32;
         let mut found = false;
+        self.touch_ag(agno);
         for rec in &mut self.ags[agno].inobt_recs {
             if agino >= rec.startino && agino < rec.startino + 64 {
                 rec.free_one(agino)?;
@@ -2618,9 +2647,9 @@ fn decode_sb_strict(
         let mut full = alloc::vec![0;sector];
         full[..512].copy_from_slice(&buf[..512]);
         dev.read_bytes(off + 512, &mut full[512..])?;
-        return Superblock::decode(&full);
+        return Superblock::decode_at(&full, off != 0);
     }
-    Superblock::decode(buf)
+    Superblock::decode_at(buf, off != 0)
 }
 
 pub(crate) fn fsbno_to_byte(

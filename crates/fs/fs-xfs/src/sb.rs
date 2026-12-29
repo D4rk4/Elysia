@@ -166,6 +166,10 @@ impl Superblock {
     /// [`XfsError::UnsupportedVersion`], [`XfsError::BadCrc`], or
     /// [`XfsError::InvalidGeometry`] on invalid input.
     pub fn decode(buf: &[u8]) -> Result<Self, XfsError> {
+        Self::decode_at(buf, false)
+    }
+
+    pub(crate) fn decode_at(buf: &[u8], secondary: bool) -> Result<Self, XfsError> {
         if buf.len() < XFS_SB_SECTOR_SIZE {
             return Err(XfsError::BufferTooShort);
         }
@@ -220,7 +224,9 @@ impl Superblock {
             || logblocks == XFS_POISON_U32
             || u64::from(logblocks) >= dblocks
             || rootino == 0
-            || rootino == XFS_POISON_U64
+            // mkfs may have written a secondary before it allocated root.
+            // Verify its real bytes and CRC, never use it to locate root.
+            || (rootino == XFS_POISON_U64 && !(secondary && buf[126] == 1))
             || fdblocks > dblocks
             || ifree > icount
         {

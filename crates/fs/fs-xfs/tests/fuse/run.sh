@@ -24,7 +24,10 @@ cd "$root"
 for which in test scratch; do
     mkdir "$which"
     truncate -s 2G "$which.img"
-    mkfs.xfs -q -b size=4096 -s size=512 -d agcount=4 -l size=64m -m crc=1,finobt=1,reflink=0,rmapbt=0 "$which.img"
+    mkfs.xfs -q -b size=4096 -s size=512 -d agcount=4 -l size=64m -m crc=1,finobt=0,inobtcount=0,bigtime=0,reflink=0,rmapbt=0 -i sparse=0 "$which.img"
+    # Have Linux initialise its per-AG reserves before handing over the image.
+    sudo mount -t xfs -o loop,nodev,nosuid,noexec "$which.img" "$which"
+    sudo umount "$which"
 done
 cat > helper <<'HELPER'
 #!/usr/bin/env bash

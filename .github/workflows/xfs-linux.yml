@@ -33,6 +33,7 @@ jobs:
           rustup target add x86_64-unknown-uefi
           cargo build --offline --no-default-features --target x86_64-unknown-uefi
           sudo env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELYSIA_XFS_LINUX_TEST=1 bash tests/linux_recovery.sh
+          sudo env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELYSIA_XFS_LINUX_TEST=1 bash tests/quota_rt.sh
   fstests:
     if: github.repository == 'D4rk4/Elysia'
     runs-on: ubuntu-24.04

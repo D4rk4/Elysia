@@ -493,6 +493,7 @@ fn rootfs_alloc_tree_split_reclaim_and_full_device() {
         .unwrap();
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn rootfs_concurrent_readers_cache_invalidation() {
     use fs_xfs::block_dev::CachedDevice;
@@ -865,4 +866,83 @@ fn sparse_clusters_are_reclaimable_and_holes_are_never_allocated() {
     let fs = RootVolume::mount(v.unmount().unwrap()).unwrap();
     assert_eq!(fs.view().unwrap().readdir(r).unwrap().len(), 40);
     assert_eq!(fs.view().unwrap().statfs().icount, 96);
+}
+
+#[test]
+fn metadata_only_edit_skips_unrelated_allocation_groups() {
+    use std::cell::Cell;
+    struct Probe(MemBlockDevice, Cell<u64>);
+    impl XfsBlockDevice for Probe {
+        fn size_bytes(&self) -> u64 {
+            self.0.size_bytes()
+        }
+        fn read_bytes(&self, off: u64, buf: &mut [u8]) -> Result<(), XfsError> {
+            if off >= 128 * 4096 && !(LOG as u64..LOG as u64 + 32 * 4096).contains(&off) {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.read_bytes(off, buf)
+        }
+        fn write_bytes(&mut self, off: u64, buf: &[u8]) -> Result<(), XfsError> {
+            if off >= 128 * 4096 && !(LOG as u64..LOG as u64 + 32 * 4096).contains(&off) {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.write_bytes(off, buf)
+        }
+        fn flush(&mut self) -> Result<(), XfsError> {
+            Ok(())
+        }
+    }
+    let mut v = RootVolume::mount(Probe(trace().dev, Cell::new(0))).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    v.view().unwrap().device().1.set(0);
+    let ino = v.transaction(|e| e.create(r, "new", 0o600)).unwrap();
+    v.transaction(|e| e.setattr(ino, Some(0o644), None, None))
+        .unwrap();
+    assert_eq!(v.view().unwrap().device().1.get(), 0);
+    let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(fs.getattr(ino).unwrap().mode & 0o777, 0o644);
+    fs.fsck_invariants().unwrap();
+}
+
+#[test]
+fn atomic_large_write_survives_remount() {
+    let mut image = DiskXfs::format(
+        MemBlockDevice::new(4096 * 2 * 4096),
+        4096,
+        512,
+        2,
+        4096,
+        128,
+    )
+    .unwrap()
+    .into_device()
+    .into_inner();
+    let log = (4096 + 4) * 4096;
+    image[log..log + 1024].copy_from_slice(&trace().dev.as_slice()[LOG..LOG + 1024]);
+    let mut v = RootVolume::mount(MemBlockDevice::from_vec(image)).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    let payload = vec![0xb7; 17 * 1024 * 1024 + 53];
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(r, "large", 0o600)?;
+            e.write(i, 0, &payload)?;
+            Ok(i)
+        })
+        .unwrap();
+    let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+    fs.fsck_invariants().unwrap();
+    assert_eq!(fs.read(ino, 0, payload.len()).unwrap(), payload);
+}
+
+#[test]
+fn mkfs_in_progress_root_placeholder_is_secondary_only() {
+    use fs_xfs::crc32c::xfs_write_crc;
+    for (at, flag, ok) in [(128 * 4096, 1, true), (128 * 4096, 0, false), (0, 1, false)] {
+        let mut img = trace().dev.into_inner();
+        let sb = &mut img[at..at + 512];
+        sb[126] = flag;
+        sb[56..64].fill(0xff);
+        xfs_write_crc(sb, 224);
+        assert_eq!(RootVolume::mount(MemBlockDevice::from_vec(img)).is_ok(), ok);
+    }
 }

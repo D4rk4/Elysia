@@ -181,15 +181,124 @@ pub(super) fn recover<R: BlockRead>(
     Ok(replay.overlay)
 }
 
-/// Pending extent-free intents. The original tail stays pinned until
-/// the matching EFD and the free-space updates have committed together.
+const LI_EFI: u16 = 0x1236;
+const LI_RUI: u16 = 0x1240;
+const LI_CUI: u16 = 0x1242;
+
+/// Only ordinary data-fork reverse mappings and shared-domain refcounts.
+/// The missing work is checked against inode mappings before any writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Free,
+    Increase,
+    Decrease,
+    Reverse {
+        owner: u64,
+        offset: u64,
+        map: bool,
+        shared: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pending {
+    pub(crate) start: u64,
+    pub(crate) count: u64,
+    pub(crate) action: Action,
+}
+
+/// Keep the original tail pinned until the matching EFD, CUD and RUD and
+/// their associated allocation-tree updates have committed together.
 #[derive(Default)]
 pub(crate) struct Deferred {
-    pub(crate) ranges: Vec<(u64, u64)>,
+    pub(crate) ranges: Vec<Pending>,
     pub(super) done: Vec<Vec<u8>>,
     pub(super) tail: u64,
     pub(super) live: u64,
 }
+impl Deferred {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.done.is_empty()
+    }
+
+    fn add_intent(&mut self, kind: u16, format: &[u8]) -> Result<()> {
+        let (n, width) = extent_layout(kind, format)?;
+        if n > 128 || self.ranges.len() + n > 4096 {
+            return Err(refuse());
+        }
+        let mut done = format[..16].to_vec();
+        done[..2].copy_from_slice(&(kind + 1).to_le_bytes());
+        if kind != LI_EFI {
+            done[4..8].fill(0);
+        }
+        for e in format[16..].chunks_exact(width) {
+            if kind == LI_EFI {
+                // Both packed and aligned Linux EFIs get an aligned EFD.
+                done.extend_from_slice(&e[..12]);
+                done.extend_from_slice(&[0; 4]);
+            }
+            self.ranges.push(decode_extent(kind, e)?);
+        }
+        self.done.push(done);
+        Ok(())
+    }
+}
+
+fn extent_layout(kind: u16, format: &[u8]) -> Result<(usize, usize)> {
+    let n = le32(format, 4).ok_or_else(refuse)? as usize;
+    let bytes = format.len().checked_sub(16).ok_or_else(refuse)?;
+    if le16(format, 2) != Some(1) || n == 0 || !bytes.is_multiple_of(n) {
+        return Err(refuse());
+    }
+    let width = bytes / n;
+    match (kind, width) {
+        (LI_EFI, 12 | 16) | (LI_CUI, 16) | (LI_RUI, 32) => Ok((n, width)),
+        _ => Err(refuse()),
+    }
+}
+
+fn decode_extent(kind: u16, e: &[u8]) -> Result<Pending> {
+    let (b, n, action) = match kind {
+        LI_EFI => (0, 8, Action::Free),
+        LI_CUI => (
+            0,
+            8,
+            match le32(e, 12) {
+                Some(1) => Action::Increase,
+                Some(2) => Action::Decrease,
+                _ => return Err(refuse()),
+            },
+        ),
+        LI_RUI => {
+            let flags = le32(e, 28).ok_or_else(refuse)?;
+            if !(1..=4).contains(&flags) {
+                return Err(refuse());
+            }
+            (
+                8,
+                24,
+                Action::Reverse {
+                    owner: le64(e, 0).ok_or_else(refuse)?,
+                    offset: le64(e, 16).ok_or_else(refuse)?,
+                    map: flags <= 2,
+                    shared: flags == 2 || flags == 4,
+                },
+            )
+        }
+        _ => return Err(refuse()),
+    };
+    let start = le64(e, b).ok_or_else(refuse)?;
+    let count = u64::from(le32(e, n).ok_or_else(refuse)?);
+    if count == 0 || start.checked_add(count).is_none() {
+        return Err(refuse());
+    }
+    Ok(Pending {
+        start,
+        count,
+        action,
+    })
+}
+
 pub(super) fn deferred(records: &[Record]) -> Result<Deferred> {
     let mut pending = BTreeMap::new();
     for transaction in assemble(records)? {
@@ -208,27 +317,32 @@ pub(super) fn deferred(records: &[Record]) -> Result<Deferred> {
                     return Err(refuse());
                 }
             } else {
+                if item.magic == 0x1237 {
+                    extent_layout(LI_EFI, item.format())?;
+                }
+                if matches!(item.magic, 0x1241 | 0x1243)
+                    && (item.regions.len() != 1 || item.format().len() != 16)
+                {
+                    return Err(refuse());
+                }
                 pending.remove(&(item.magic - 1, id));
             }
         }
     }
     let mut work = Deferred::default();
-    for ((kind, _), mut format) in pending {
-        if kind != 0x1236 || le16(&format, 2) != Some(1) {
+    for ((kind, _), format) in pending {
+        work.add_intent(kind, &format)?;
+    }
+    // Intersecting updates in the same tree require replay ordering that
+    // cannot be inferred from intent IDs. Reject even duplicate frees.
+    work.ranges.sort_unstable_by_key(|r| r.start);
+    let mut ends = [0; 2];
+    for r in &work.ranges {
+        let end = &mut ends[usize::from(matches!(r.action, Action::Reverse { .. }))];
+        if r.start < *end {
             return Err(refuse());
         }
-        let n = le32(&format, 4).ok_or_else(refuse)? as usize;
-        if !(1..=128).contains(&n) || format.len() != 16 + n * 16 || work.ranges.len() + n > 4096 {
-            return Err(refuse());
-        }
-        for e in format[16..].as_chunks::<16>().0 {
-            work.ranges.push((
-                le64(e, 0).ok_or_else(refuse)?,
-                u64::from(le32(e, 8).ok_or_else(refuse)?),
-            ));
-        }
-        format[..2].copy_from_slice(&0x1237u16.to_le_bytes());
-        work.done.push(format);
+        *end = r.start + r.count;
     }
     Ok(work)
 }
@@ -836,15 +950,15 @@ fn put_fork(fork: &mut [u8], region: &[u8], btree_root: bool) -> Result<()> {
 }
 
 fn le16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    be::bytes(b, at).map(u16::from_le_bytes)
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    be::bytes(b, at).map(u32::from_le_bytes)
 }
 
 fn le64(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    be::bytes(b, at).map(u64::from_le_bytes)
 }
 
 #[cfg(test)]
@@ -931,6 +1045,51 @@ mod tests {
         f[2..4].copy_from_slice(&1u16.to_le_bytes());
         f[8..16].copy_from_slice(&id.to_le_bytes());
         f
+    }
+
+    #[test]
+    fn packed_efi_converts_each_extent_and_preserves_full_id() {
+        let mut f = item(LI_EFI, 0x1234_5678_aabb_ccdd);
+        f[4] = 2;
+        for start in [43u64, 0x1234_0000_0000] {
+            f.extend_from_slice(&start.to_le_bytes());
+            f.extend_from_slice(&7u32.to_le_bytes());
+        }
+        let mut work = Deferred::default();
+        work.add_intent(LI_EFI, &f).unwrap();
+        let done = &work.done[0];
+        assert_eq!(le16(done, 0), Some(0x1237));
+        assert_eq!(&done[2..16], &f[2..16]);
+        assert_eq!(done.len(), 48);
+        assert_eq!(&done[16..28], &f[16..28]);
+        assert_eq!(&done[32..44], &f[28..40]);
+        assert_eq!(le32(done, 28), Some(0));
+        assert_eq!(le32(done, 44), Some(0));
+        assert_eq!(work.ranges[1].start, 0x1234_0000_0000);
+        f.pop();
+        assert!(work.add_intent(LI_EFI, &f).is_err());
+    }
+
+    #[test]
+    fn count_and_reverse_done_have_no_extent_payload() {
+        for kind in [LI_CUI, LI_RUI] {
+            let mut f = item(kind, u64::MAX - 4);
+            f[4] = 1;
+            if kind == LI_RUI {
+                f.extend_from_slice(&65u64.to_le_bytes());
+            }
+            f.extend_from_slice(&48u64.to_le_bytes());
+            if kind == LI_RUI {
+                f.extend_from_slice(&0u64.to_le_bytes());
+            }
+            f.extend_from_slice(&2u32.to_le_bytes());
+            f.extend_from_slice(&1u32.to_le_bytes());
+            let mut work = Deferred::default();
+            work.add_intent(kind, &f).unwrap();
+            assert_eq!(work.done[0], item(kind + 1, u64::MAX - 4));
+            assert_eq!(work.ranges[0].start, 48);
+            assert_eq!(work.ranges[0].count, 2);
+        }
     }
 
     #[test]
