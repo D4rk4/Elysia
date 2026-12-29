@@ -134,7 +134,7 @@ impl<D: XfsBlockDevice> View<D> {
             log_incompat: read_be_u32(raw, 220),
         };
         let base = sb.fsblock_byte_offset(sb.logstart);
-        let (mut pos, clean) =
+        let (mut pos, clean, work) =
             log::cursor(&mut self.inner.external_log().unwrap_or(&self.inner), &sb)?;
         if !clean {
             if !recover {
@@ -155,6 +155,12 @@ impl<D: XfsBlockDevice> View<D> {
                 self.inner.write_bytes(s * 512, &bytes[..])?;
             }
             self.inner.flush()?;
+            if !work.ranges.is_empty() {
+                self.overlay = replay::Overlay::default();
+                let mut batch = Batch::resume(base, sb.uuid, pos);
+                batch.deferred = work;
+                return Ok(batch);
+            }
             pos.submit(&mut self.inner, base, &marker)?;
             self.inner.flush()?;
             self.overlay = replay::Overlay::default();

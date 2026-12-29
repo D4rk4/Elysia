@@ -23,14 +23,21 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         let mut fs = DiskXfs::mount(dev)?;
         let orphans = fs.check_profile()?;
         fs.dev.inner.flush()?;
-        fs.dev.begin(fs.sb, &fs.sb_raw, true)?;
+        let recovery = fs.dev.begin(fs.sb, &fs.sb_raw, true)?;
+        let complete = !recovery.deferred.ranges.is_empty();
+        if complete {
+            fs.dev.batch = Some(recovery);
+        }
         fs.read_only = false;
         let mut v = Self {
             fs: Some(fs),
             pins: BTreeMap::new(),
         };
-        if !orphans.is_empty() {
+        if complete || !orphans.is_empty() {
             v.transaction(|edit| {
+                if complete {
+                    edit.fs.complete_frees()?;
+                }
                 for i in orphans {
                     edit.fs.reap(i)?;
                 }
@@ -54,7 +61,9 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         let mut fs = self.fs.take().ok_or(XfsError::InvalidLogRecord)?;
         let backup = (fs.sb, fs.sb_raw, fs.ags.clone());
         let build = (|| {
-            fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
+            if fs.dev.batch.is_none() {
+                fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
+            }
             fs.dev.batch.as_mut().unwrap().pinned = self.pins.keys().copied().collect();
             let usage = fs.usage()?;
             let mut edit = Edit {

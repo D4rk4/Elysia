@@ -336,3 +336,43 @@ fn reverse_map(buf: &[u8], maps: &[Mapping]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    /// Only finish EFI records when all metadata reservations are known.
+    pub(super) fn complete_frees(&mut self) -> Result<()> {
+        use crate::extent::ranges_overlap;
+        if self.shared_enabled() || self.rmap_enabled() || read_be_u16(&self.sb_raw, 176) != 0 {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        let owners = self.ownership()?;
+        let ranges = self.dev.batch.as_ref().unwrap().deferred.ranges.clone();
+        for (start, count) in ranges {
+            let idx = (start >> self.agblklog) as usize;
+            let block = start & ((1u64 << self.agblklog) - 1);
+            let ag = self.ags.get(idx).ok_or(XfsError::InvalidGeometry)?;
+            if block == 0
+                || count == 0
+                || block + count > u64::from(ag.length)
+                || ag.bnolevel != 1
+                || ag.cntlevel != 1
+                || ag.inobt_level != 1
+                || ag.finobt_level > 1
+                || (self.logstart != 0
+                    && ranges_overlap(start, count, self.logstart, u64::from(self.sb.logblocks)))
+                || [ag.bnoroot, ag.cntroot, ag.inobt_root, ag.finobt_root]
+                    .iter()
+                    .chain(&ag.fl_blocks)
+                    .any(|&b| ranges_overlap(block, count, u64::from(b), 1))
+                || owners
+                    .unique
+                    .iter()
+                    .any(|&(s, e)| ranges_overlap(start, count, s, e - s))
+            {
+                return Err(XfsError::InvalidLogRecord);
+            }
+            self.free_blocks_fsbno(start, count)?;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+}

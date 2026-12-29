@@ -313,7 +313,7 @@ pub(super) enum LogState {
 pub(super) fn cursor<R: BlockRead>(
     reader: &mut R,
     sb: &Superblock,
-) -> Result<(super::write::Cursor, bool)> {
+) -> Result<(super::write::Cursor, bool, super::replay::Deferred)> {
     let log = Log::new(sb)?;
     let Some(Head::At(head)) = log.head(reader)? else {
         return Err(refuse());
@@ -329,16 +329,18 @@ pub(super) fn cursor<R: BlockRead>(
             cycle += 1;
         }
     }
+    let mut work = super::replay::Deferred::default();
     if !last.is_unmount() {
         let records = log
             .read_range(reader, sb, last.tail_lsn, head)?
             .map_err(|_| refuse())?;
-        if records.first().map(|r| r.lsn) != Some(last.tail_lsn)
-            || !super::replay::can_checkpoint(&records)?
-        {
+        if records.first().map(|r| r.lsn) != Some(last.tail_lsn) {
             return Err(refuse());
         }
-        if log.distance(last.tail_lsn & 0xffff_ffff, head) + 2 >= log.bbnum {
+        work = super::replay::deferred(&records)?;
+        work.tail = last.tail_lsn;
+        work.live = log.distance(last.tail_lsn & 0xffff_ffff, head);
+        if work.live + 2 >= log.bbnum {
             return Err(refuse());
         }
     }
@@ -350,6 +352,7 @@ pub(super) fn cursor<R: BlockRead>(
             capacity: u32::try_from(log.bbnum).map_err(|_| refuse())?,
         },
         last.is_unmount(),
+        work,
     ))
 }
 

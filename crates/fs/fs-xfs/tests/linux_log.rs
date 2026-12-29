@@ -679,3 +679,78 @@ fn rootfs_online_growth_and_counter_repair() {
     assert_eq!(v.view().unwrap().statfs().fdblocks, before + 124);
     assert_eq!(v.view().unwrap().statfs().agcount, 3);
 }
+
+#[test]
+fn lazy_read_only_mount_skips_unused_allocation_trees() {
+    let mut image = populate(trace().dev).unwrap().into_inner();
+    image[128 * 4096 + 4096 + 100] ^= 1;
+    assert!(DiskXfs::mount(MemBlockDevice::from_vec(image.clone())).is_err());
+    let mut lazy = DiskXfs::mount_lazy(MemBlockDevice::from_vec(image)).unwrap();
+    let r = lazy.superblock().rootino;
+    let d = lazy.lookup(r, "home").unwrap();
+    assert_eq!(
+        lazy.read(lazy.lookup(d, "sample").unwrap(), 0, 17).unwrap(),
+        b"XFSB is file data"
+    );
+    assert!(lazy.fsck_invariants().is_err() && lazy.create(d, "bad", 0o600).is_err());
+}
+
+fn with_free_intent(owned: bool) -> Vec<u8> {
+    use fs_xfs::{crc32c::xfs_write_crc, extent::Extent};
+    let d = DiskXfs::populate_classic_image(trace().dev, |e| {
+        let i = e.create(e.superblock().rootino, "file", 0o600)?;
+        e.write(i, 0, b"x")?;
+        Ok(())
+    })
+    .unwrap();
+    let fs = DiskXfs::mount(d).unwrap();
+    let i = fs.lookup(fs.superblock().rootino, "file").unwrap();
+    let mut image = fs.into_device().into_inner();
+    let at = i as usize * 512;
+    let inode = &mut image[at..at + 512];
+    let extent = Extent::decode(inode[176..192].try_into().unwrap()).unwrap();
+    if !owned {
+        inode[56..72].fill(0);
+        inode[76..80].fill(0);
+        inode[176..192].fill(0);
+        xfs_write_crc(inode, 100);
+    }
+    image[LOG..LOG + 32 * 4096].fill(0);
+    unmount(&mut image);
+    let mut body = Vec::new();
+    op(&mut body, 1, &[]);
+    let mut th = [0; 16];
+    th[..4].copy_from_slice(&0x5452414eu32.to_le_bytes());
+    th[12] = 1;
+    op(&mut body, 0, &th);
+    let mut efi = [0; 32];
+    efi[..8].copy_from_slice(&[0x36, 0x12, 1, 0, 1, 0, 0, 0]);
+    efi[8] = 42;
+    efi[16..24].copy_from_slice(&extent.start_block.to_le_bytes());
+    efi[24] = 1;
+    op(&mut body, 0, &efi);
+    op(&mut body, 2, &[]);
+    record(&mut image, 2, 2, 4, body);
+    image
+}
+
+#[test]
+fn rootfs_deferred_free_is_durable_and_idempotent() {
+    let mut t = trace();
+    let mut image = with_free_intent(false);
+    t.dev = MemBlockDevice::from_vec(image.clone());
+    let before = DiskXfs::mount(t.dev.clone()).unwrap().statfs().fdblocks;
+    let v = RootVolume::mount(&mut t).unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before + 1);
+    let t = v.unmount().unwrap();
+    for (off, bytes) in &t.writes {
+        let at = *off as usize;
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+        let v = RootVolume::mount(MemBlockDevice::from_vec(image.clone())).unwrap();
+        assert_eq!(v.view().unwrap().statfs().fdblocks, before + 1);
+    }
+    let mut t = trace();
+    t.dev = MemBlockDevice::from_vec(with_free_intent(true));
+    assert!(RootVolume::mount(&mut t).is_err());
+    assert!(t.writes.is_empty());
+}

@@ -157,6 +157,7 @@ fn buffer_format(offset: u64, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(crate) struct Batch {
+    pub(crate) deferred: super::replay::Deferred,
     base: u64,
     length: u64,
     uuid: [u8; 16],
@@ -216,6 +217,7 @@ impl Batch {
         Self {
             cursor,
             reusable: true,
+            deferred: Default::default(),
             pinned: Default::default(),
             freed: Vec::new(),
             base,
@@ -295,7 +297,12 @@ impl Batch {
 
     fn records(&self) -> Result<Vec<Vec<u8>>> {
         let mut th = Vec::new();
-        for field in [0x5452414eu32, 40, TID, self.meta.len() as u32] {
+        for field in [
+            0x5452414eu32,
+            40,
+            TID,
+            (self.meta.len() + self.deferred.done.len()) as u32,
+        ] {
             th.extend_from_slice(&field.to_le_bytes());
         }
         let mut body = Body::default();
@@ -310,15 +317,26 @@ impl Batch {
             body.op(0, &format);
             body.op(0, bytes);
         }
+        for item in &self.deferred.done {
+            if body.bytes.len() + item.len() + 12 > DATA_MAX {
+                bodies.push(core::mem::take(&mut body));
+            }
+            body.op(0, item);
+        }
         bodies.push(body);
         let mut commit = Body::default();
         commit.op(2, &[]);
         bodies.push(commit);
         let mut pos = self.cursor;
         let mut encoded = Vec::new();
-        let mut reserved = 2u64;
+        let mut reserved = 2u64 + self.deferred.live;
+        let tail = if self.deferred.done.is_empty() {
+            self.cursor.lsn()
+        } else {
+            self.deferred.tail
+        };
         for body in bodies {
-            let bytes = body.encode(self.uuid, pos, self.cursor.lsn())?;
+            let bytes = body.encode(self.uuid, pos, tail)?;
             let n = (bytes.len() / BB) as u32;
             reserved += u64::from(n);
             // Preserve the last valid unmount until the commit is durable.

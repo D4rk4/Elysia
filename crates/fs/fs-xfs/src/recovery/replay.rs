@@ -181,17 +181,56 @@ pub(super) fn recover<R: BlockRead>(
     Ok(replay.overlay)
 }
 
-/// An in-place checkpoint must not silently discard any deferred work,
-/// quota changes, or an operation only handled by read-only replay.
-pub(super) fn can_checkpoint(records: &[Record]) -> Result<bool> {
+/// Pending extent-free intents. The original tail stays pinned until
+/// the matching EFD and the free-space updates have committed together.
+#[derive(Default)]
+pub(crate) struct Deferred {
+    pub(crate) ranges: Vec<(u64, u64)>,
+    pub(super) done: Vec<Vec<u8>>,
+    pub(super) tail: u64,
+    pub(super) live: u64,
+}
+pub(super) fn deferred(records: &[Record]) -> Result<Deferred> {
+    let mut pending = BTreeMap::new();
     for transaction in assemble(records)? {
         for item in parse_items(&transaction)? {
-            if !matches!(item.magic, LI_BUF | LI_INODE | LI_ICREATE) {
-                return Ok(false);
+            match item.magic {
+                LI_BUF | LI_INODE | LI_ICREATE => continue,
+                0x1236 | 0x1237 | 0x1240..=0x1249 => {}
+                _ => return Err(refuse()),
+            }
+            let id = le64(item.format(), 8).ok_or_else(refuse)?;
+            if item.magic & 1 == 0 {
+                if pending
+                    .insert((item.magic, id), item.format().to_vec())
+                    .is_some()
+                {
+                    return Err(refuse());
+                }
+            } else {
+                pending.remove(&(item.magic - 1, id));
             }
         }
     }
-    Ok(true)
+    let mut work = Deferred::default();
+    for ((kind, _), mut format) in pending {
+        if kind != 0x1236 || le16(&format, 2) != Some(1) {
+            return Err(refuse());
+        }
+        let n = le32(&format, 4).ok_or_else(refuse)? as usize;
+        if !(1..=128).contains(&n) || format.len() != 16 + n * 16 || work.ranges.len() + n > 4096 {
+            return Err(refuse());
+        }
+        for e in format[16..].chunks_exact(16) {
+            work.ranges.push((
+                le64(e, 0).ok_or_else(refuse)?,
+                u64::from(le32(e, 8).ok_or_else(refuse)?),
+            ));
+        }
+        format[..2].copy_from_slice(&0x1237u16.to_le_bytes());
+        work.done.push(format);
+    }
+    Ok(work)
 }
 
 /// Whether a bmap or exchange intent has no done item after it. Both carry

@@ -607,6 +607,17 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     /// # Errors
     /// Returns [`XfsError`] if headers/CRCs/geometry are invalid or unsupported incompat flags exist.
     pub fn mount(dev: D) -> Result<Self, XfsError> {
+        Self::open_volume(dev, false)
+    }
+
+    /// Read-only boot path. Replay the native log and fetch inode and directory
+    /// blocks on demand without walking all allocation trees. Full invariants
+    /// and all mutations require an ordinary mount.
+    pub fn mount_lazy(dev: D) -> Result<Self, XfsError> {
+        Self::open_volume(dev, true)
+    }
+
+    fn open_volume(dev: D, lazy: bool) -> Result<Self, XfsError> {
         let mut sb_buf = [0u8; XFS_SB_SECTOR_SIZE];
         dev.read_bytes(0, &mut sb_buf)?;
         let original = decode_sb_strict(&dev, 0, &sb_buf)?;
@@ -667,10 +678,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let has_rmap_or_reflink = (sb.features_ro_compat
             & (XFS_SB_FEAT_RO_COMPAT_RMAPBT | XFS_SB_FEAT_RO_COMPAT_REFLINK))
             != 0;
-        let read_only = dev.native || has_rmap_or_reflink || features_log_incompat != 0;
+        let read_only = lazy || dev.native || has_rmap_or_reflink || features_log_incompat != 0;
 
         let mut ags = Vec::new();
-        for agno in 0..sb.agcount {
+        for agno in 0..if lazy { 0 } else { sb.agcount } {
             let ag_base = u64::from(agno) * u64::from(sb.agblocks) * bs;
             let sector = usize::from(sb.sectsize);
             let mut headers = alloc::vec![0;3*sector];
@@ -1851,6 +1862,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     /// # Errors
     /// Returns [`XfsError`] if any invariant is violated.
     pub fn fsck_invariants(&self) -> Result<(), XfsError> {
+        if self.ags.is_empty() {
+            return Err(XfsError::UnsupportedVersion);
+        }
         let bs = u64::from(self.sb.blocksize);
         let mut total_free = 0u64;
         let mut total_icount = 0u64;
@@ -1897,13 +1911,28 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     if (rec.free_bitmap & (1u64 << bit)) == 0 {
                         let ino = (u64::from(ag.seqno) << (self.agblklog + self.inopblog))
                             | u64::from(rec.startino + bit);
-                        if ino < self.sb.rootino {
-                            continue;
+                        let di = self.read_inode(ino)?;
+                        if di.mode == 0 {
+                            return Err(XfsError::InvalidGeometry);
                         }
-                        if let Ok(di) = self.read_inode(ino)
-                            && (di.ftype() == FileType::Regular || di.format != 1)
-                            && let Ok(exts) = self.load_data_extents(&di)
-                        {
+                        if di.format == 2 || di.format == 3 {
+                            let exts = self.load_data_extents(&di)?;
+                            for e in &exts {
+                                let group = self
+                                    .ags
+                                    .get((e.start_block >> self.agblklog) as usize)
+                                    .ok_or(XfsError::InvalidGeometry)?;
+                                let rel = e.start_block & ((1u64 << self.agblklog) - 1);
+                                let n = u64::from(e.block_count);
+                                if rel == 0
+                                    || rel + n > u64::from(group.length)
+                                    || group.free_tree.runs().iter().any(|&(s, count)| {
+                                        crate::extent::ranges_overlap(rel, n, s, count)
+                                    })
+                                {
+                                    return Err(XfsError::ConservationViolation);
+                                }
+                            }
                             if has_any_overlap(&exts) {
                                 return Err(XfsError::ExtentOverlap);
                             }
@@ -1952,7 +1981,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     fn ino_to_ag(&self, ino: u64) -> Result<usize, XfsError> {
         let shift = u32::from(self.agblklog) + u32::from(self.inopblog);
         let agno = (ino >> shift) as usize;
-        if agno >= self.ags.len() {
+        if agno >= self.sb.agcount as usize {
             return Err(XfsError::InvalidGeometry);
         }
         Ok(agno)
@@ -1964,7 +1993,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let agino = ino & ((1u64 << shift) - 1);
         let agblk = agino >> u32::from(self.inopblog);
         let off_in_blk = agino & ((1u64 << u32::from(self.inopblog)) - 1);
-        if agblk >= u64::from(self.sb.agblocks) {
+        if agblk >= u64::from(self.sb.agblocks)
+            || (agno as u64) * u64::from(self.sb.agblocks) + agblk >= self.sb.dblocks
+        {
             return Err(XfsError::InvalidGeometry);
         }
         let abs_blk = u64::from(agno as u32)
