@@ -626,3 +626,37 @@ fn rootfs_remote_attrs_reclaim() {
     v.transaction(|e| e.unlink(root, "large")).unwrap();
     assert_eq!(v.view().unwrap().statfs().fdblocks, before);
 }
+
+#[test]
+fn external_log_is_separate_and_required() {
+    use fs_xfs::{block_dev::DeviceSet, crc32c::xfs_write_crc};
+    let mut image = trace().dev.into_inner();
+    let log = MemBlockDevice::from_vec(image[LOG..LOG + 32 * 4096].to_vec());
+    image[LOG..LOG + 32 * 4096].fill(0);
+    for o in [0, 128 * 4096] {
+        image[o + 48..o + 56].fill(0);
+        xfs_write_crc(&mut image[o..o + 512], 224);
+    }
+    let data = MemBlockDevice::from_vec(image);
+    assert!(DiskXfs::mount(data.clone()).is_err());
+    let mut v = RootVolume::mount(DeviceSet {
+        data,
+        log: Some(log),
+        realtime: None,
+    })
+    .unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    v.transaction(|e| e.create(r, "external", 0o600)).unwrap();
+    let both = v.unmount().unwrap();
+    assert!(
+        both.log.as_ref().unwrap().as_slice()[1024..]
+            .iter()
+            .any(|b| *b != 0)
+    );
+    assert!(
+        both.data.as_slice()[LOG..LOG + 32 * 4096]
+            .iter()
+            .all(|b| *b == 0)
+    );
+    assert!(DiskXfs::mount(both).unwrap().lookup(r, "external").is_ok());
+}

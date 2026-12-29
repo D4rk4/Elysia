@@ -24,6 +24,7 @@ mnt=$work/mnt
 source_img=$work/live.img
 snapshot=$work/dirty.img
 oracle=$work/linux.img
+aux_device=
 loop_device=
 unmount_image() {
     umount "$mnt"
@@ -35,7 +36,8 @@ cleanup() {
         umount "$mnt" || { echo "Unmount failed, retained $work" >&2; exit 1; }
     fi
     if [[ -n $loop_device ]]; then losetup -d "$loop_device"; fi
-    rm -f -- "$source_img" "$snapshot" "$oracle" "$work/result"
+    if [[ -n $aux_device ]]; then losetup -d "$aux_device"; fi
+    rm -f -- "$work/aux.img" "$source_img" "$snapshot" "$oracle" "$work/result"
     rmdir "$mnt" "$work"
 }
 trap cleanup EXIT
@@ -190,3 +192,30 @@ cmp "$mnt/after" "$work/result"
 unmount_image
 xfs_repair -n "$snapshot"
 echo "PASS rootfs: Linux read the in-place checkpoint with norecovery"
+
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+truncate -s 64M "$work/aux.img"
+mkfs.xfs -f -q -b size=4096 -s size=512 -d agcount=2 -l "logdev=$work/aux.img,size=64m" -m "$meta" -i "$inode" "$oracle"
+cargo run --offline --release --quiet --example rootfs -- "$oracle" external "$work/aux.img"
+xfs_repair -n -l "$work/aux.img" "$oracle"
+aux_device=$(losetup --find --show "$work/aux.img")
+mount_image "$oracle" "rw,logdev=$aux_device"
+[[ $(cat "$mnt/external") == 'external log' ]]
+unmount_image
+losetup -d "$aux_device"
+aux_device=
+echo "PASS rootfs: Linux opened the external journal and read the file"
+
+rm -f -- "$oracle" "$work/aux.img"
+truncate -s 512M "$oracle"
+truncate -s 64M "$work/aux.img"
+aux_device=$(losetup --find --show "$work/aux.img")
+mkfs.xfs -f -q "${geometry[@]}" -r "rtdev=$aux_device,extsize=4096" -m "$meta" -i "$inode" "$oracle"
+mount_image "$oracle" "rw,rtdev=$aux_device"
+xfs_io -f -R -c 'pwrite -S 0x41 0 4096' "$mnt/rt"
+unmount_image
+losetup -d "$aux_device"
+aux_device=
+cargo run --offline --release --quiet --example rootfs -- "$oracle" realtime "$work/aux.img"
+echo "PASS rootfs: Rust read file data from a Linux realtime device"

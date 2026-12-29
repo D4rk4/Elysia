@@ -5,6 +5,19 @@ use alloc::vec::Vec;
 
 /// Synchronous random-access byte/block storage backing [`crate::disk_fs::DiskXfs`].
 pub trait XfsBlockDevice {
+    /// An external journal if explicitly supplied by the caller.
+    fn external_log(&self) -> Option<&dyn XfsBlockDevice> {
+        None
+    }
+    /// Submit external journal I/O. Flush must cover both devices.
+    fn write_external_log(&mut self, _off: u64, _data: &[u8]) -> Result<(), XfsError> {
+        Err(XfsError::UnsupportedVersion)
+    }
+    /// An optional separate realtime data device.
+    fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
+        None
+    }
+
     /// Total addressable capacity of the device in bytes.
     fn size_bytes(&self) -> u64;
 
@@ -225,6 +238,16 @@ impl<D: XfsBlockDevice> CachedDevice<D> {
     }
 }
 impl<D: XfsBlockDevice> XfsBlockDevice for CachedDevice<D> {
+    fn external_log(&self) -> Option<&dyn XfsBlockDevice> {
+        self.inner.external_log()
+    }
+    fn write_external_log(&mut self, o: u64, d: &[u8]) -> Result<(), XfsError> {
+        self.inner.write_external_log(o, d)
+    }
+    fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
+        self.inner.realtime()
+    }
+
     fn size_bytes(&self) -> u64 {
         self.inner.size_bytes()
     }
@@ -267,5 +290,46 @@ impl<D: XfsBlockDevice> XfsBlockDevice for CachedDevice<D> {
     }
     fn flush(&mut self) -> Result<(), XfsError> {
         self.inner.flush()
+    }
+}
+
+/// Matching data, optional journal and optional realtime devices. The caller
+/// must guarantee that the devices do not alias one another.
+pub struct DeviceSet<D> {
+    /// Primary XFS volume.
+    pub data: D,
+    /// External log, exactly when sb_logstart is zero and sb_logblocks is nonzero.
+    pub log: Option<D>,
+    /// Separate realtime data region. Only read-only mounts are supported.
+    pub realtime: Option<D>,
+}
+impl<D: XfsBlockDevice> XfsBlockDevice for DeviceSet<D> {
+    fn size_bytes(&self) -> u64 {
+        self.data.size_bytes()
+    }
+    fn read_bytes(&self, off: u64, out: &mut [u8]) -> Result<(), XfsError> {
+        self.data.read_bytes(off, out)
+    }
+    fn write_bytes(&mut self, off: u64, bytes: &[u8]) -> Result<(), XfsError> {
+        self.data.write_bytes(off, bytes)
+    }
+    fn external_log(&self) -> Option<&dyn XfsBlockDevice> {
+        self.log.as_ref().map(|d| d as &dyn XfsBlockDevice)
+    }
+    fn write_external_log(&mut self, off: u64, bytes: &[u8]) -> Result<(), XfsError> {
+        self.log
+            .as_mut()
+            .ok_or(XfsError::UnsupportedVersion)?
+            .write_bytes(off, bytes)
+    }
+    fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
+        self.realtime.as_ref().map(|d| d as &dyn XfsBlockDevice)
+    }
+    fn flush(&mut self) -> Result<(), XfsError> {
+        self.data.flush()?;
+        if let Some(log) = &mut self.log {
+            log.flush()?;
+        }
+        Ok(())
     }
 }

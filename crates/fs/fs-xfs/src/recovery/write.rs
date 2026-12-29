@@ -50,9 +50,16 @@ impl Cursor {
         bytes: &[u8],
     ) -> Result<()> {
         let n = bytes.len().min((self.capacity - self.block) as usize * BB);
-        dev.write_bytes(base + u64::from(self.block) * 512, &bytes[..n])?;
+        let mut write = |off, buf: &[u8]| {
+            if base == 0 {
+                dev.write_external_log(off, buf)
+            } else {
+                dev.write_bytes(off, buf)
+            }
+        };
+        write(base + u64::from(self.block) * 512, &bytes[..n])?;
         if n < bytes.len() {
-            dev.write_bytes(base, &bytes[n..])?;
+            write(base, &bytes[n..])?;
         }
         Ok(())
     }
@@ -243,7 +250,7 @@ impl Batch {
         if !(len == 512 || len == 4096 || len == 16384)
             || base % 512 != 0
             || off - base + buf.len() as u64 > len as u64
-            || (base < self.base + self.length && end > self.base)
+            || (self.base != 0 && base < self.base + self.length && end > self.base)
         {
             return Err(XfsError::InvalidGeometry);
         }

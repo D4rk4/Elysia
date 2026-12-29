@@ -155,6 +155,7 @@ struct RawDinode {
     nblocks: u64,
     nextents: u32,
     anextents: u16,
+    realtime: bool,
     forkoff: u8, // in 8-byte units; 0 means no attr fork
     aformat: u8,
     atime_sec: i64,
@@ -286,6 +287,7 @@ impl RawDinode {
             size: read_be_u64(buf, 56),
             nblocks: read_be_u64(buf, 64),
             anextents: read_be_u16(buf, 80),
+            realtime: read_be_u16(buf, 90) & 1 != 0,
             nextents: if read_be_u64(buf, 120) & (1 << 4) != 0 {
                 u32::try_from(read_be_u64(buf, 24)).map_err(|_| XfsError::Overflow)?
             } else {
@@ -564,6 +566,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             nblocks: 0,
             nextents: 0,
             anextents: 0,
+            realtime: false,
             forkoff: 0,
             aformat: 0,
             atime_sec: 0,
@@ -826,6 +829,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let mut fs = Self::mount(dev)?;
         let sb = fs.sb;
         if !fs.dev.native
+            || fs.logstart == 0
+            || fs.dev.inner.realtime().is_some()
             || fs.replayed_sectors() != 0
             || sb.blocksize != 4096
             || sb.inodesize != 512
@@ -1110,6 +1115,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             nblocks: 0,
             nextents: 0,
             anextents: 0,
+            realtime: false,
             forkoff: 0,
             aformat: 2, // XFS_DINODE_FMT_EXTENTS (default empty attr fork)
             atime_sec: 0,
@@ -1263,6 +1269,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let avail = di.size - offset;
         let to_read = usize::try_from(avail.min(len as u64)).map_err(|_| XfsError::Overflow)?;
         let bs = u64::from(self.sb.blocksize);
+        if di.realtime && di.format != 2 {
+            return Err(XfsError::UnsupportedVersion);
+        }
         let exts = self.load_data_extents(&di)?;
         let mut out = alloc::vec![0u8; to_read];
         let mut done = 0usize;
@@ -1276,6 +1285,19 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     out[done..done + chunk].fill(0);
                 }
                 Some((phys, false)) => {
+                    if di.realtime {
+                        let rt = self
+                            .dev
+                            .inner
+                            .realtime()
+                            .ok_or(XfsError::UnsupportedVersion)?;
+                        if phys >= read_be_u64(&self.sb_raw, 16) {
+                            return Err(XfsError::InvalidGeometry);
+                        }
+                        rt.read_bytes(phys * bs + inner as u64, &mut out[done..done + chunk])?;
+                        done += chunk;
+                        continue;
+                    }
                     let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
                     self.dev
                         .read_bytes(byte_off + inner as u64, &mut out[done..done + chunk])?;

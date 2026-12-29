@@ -140,8 +140,12 @@ impl Overlay {
 }
 
 /// Replay the log, or return an empty overlay when it's clean.
-pub(super) fn recover<R: BlockRead>(reader: &mut R, sb: &Superblock) -> Result<Overlay> {
-    let records = match log::state(reader, sb)? {
+pub(super) fn recover<R: BlockRead>(
+    reader: &mut R,
+    sb: &Superblock,
+    state: LogState,
+) -> Result<Overlay> {
+    let records = match state {
         LogState::Clean => return Ok(Overlay::default()),
         LogState::Dirty(records) => records,
     };

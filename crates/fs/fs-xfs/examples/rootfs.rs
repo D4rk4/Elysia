@@ -6,6 +6,36 @@ fn main() {
     assert_eq!(env::var("ELYSIA_XFS_LINUX_TEST").as_deref(), Ok("1"));
     let path = PathBuf::from(env::args_os().nth(1).expect("fixture file"));
     assert!(path.symlink_metadata().unwrap().is_file());
+    use fs_xfs::{block_dev::DeviceSet, disk_fs::DiskXfs};
+    if let Some(mode @ ("external" | "realtime")) = env::args().nth(2).as_deref() {
+        let aux = PathBuf::from(env::args_os().nth(3).unwrap());
+        assert!(aux.symlink_metadata().unwrap().is_file());
+        if mode == "external" {
+            let mut v = RootVolume::mount(DeviceSet {
+                data: FileBlockDevice::open(&path).unwrap(),
+                log: Some(FileBlockDevice::open(aux).unwrap()),
+                realtime: None,
+            })
+            .unwrap();
+            let r = v.view().unwrap().superblock().rootino;
+            v.transaction(|e| {
+                let i = e.create(r, "external", 0o644)?;
+                e.write(i, 0, b"external log")
+            })
+            .unwrap();
+            v.unmount().unwrap();
+        } else {
+            let v = DiskXfs::mount(DeviceSet {
+                data: FileBlockDevice::open_read_only(&path).unwrap(),
+                log: None,
+                realtime: Some(FileBlockDevice::open_read_only(aux).unwrap()),
+            })
+            .unwrap();
+            let ino = v.lookup(v.superblock().rootino, "rt").unwrap();
+            assert_eq!(v.read(ino, 0, 4096).unwrap(), [65; 4096]);
+        }
+        return;
+    }
     let mut v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).expect("open root");
     let r = v.view().unwrap().superblock().rootino;
     if env::args().nth(2).as_deref() == Some("recover") {

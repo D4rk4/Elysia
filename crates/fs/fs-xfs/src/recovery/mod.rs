@@ -18,7 +18,7 @@ trait BlockRead {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), Self::Error>;
 }
 
-impl<D: XfsBlockDevice> BlockRead for &D {
+impl<D: XfsBlockDevice + ?Sized> BlockRead for &D {
     type Error = XfsError;
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.read_bytes(offset, buf)
@@ -134,18 +134,20 @@ impl<D: XfsBlockDevice> View<D> {
             log_incompat: read_be_u32(raw, 220),
         };
         let base = sb.fsblock_byte_offset(sb.logstart);
-        let (mut pos, clean) = log::cursor(&mut &self.inner, &sb)?;
+        let (mut pos, clean) =
+            log::cursor(&mut self.inner.external_log().unwrap_or(&self.inner), &sb)?;
         if !clean {
             if !recover {
                 return Err(XfsError::InvalidLogRecord);
             }
             let marker = pos.clean(sb.uuid)?;
             let end = base + u64::from(pos.capacity) * 512;
-            if self
-                .overlay
-                .sectors
-                .keys()
-                .any(|s| (base..end).contains(&(s * 512)))
+            if base != 0
+                && self
+                    .overlay
+                    .sectors
+                    .keys()
+                    .any(|s| (base..end).contains(&(s * 512)))
             {
                 return Err(XfsError::InvalidLogRecord);
             }
@@ -190,29 +192,44 @@ impl<D: XfsBlockDevice> View<D> {
             || agblklog != (32 - (disk.agblocks - 1).leading_zeros()) as u8
             || raw[123] != (disk.blocksize / u32::from(disk.inodesize)).trailing_zeros() as u8
             || raw[120] != disk.blocksize.trailing_zeros() as u8
-            || read_be_u64(raw, 16) != 0
+            || match (read_be_u64(raw, 16), inner.realtime()) {
+                (0, None) => false,
+                (0, Some(_)) | (_, None) => true,
+                (blocks, Some(rt)) => blocks.checked_mul(bs).is_none_or(|n| n > rt.size_bytes()),
+            }
         {
             return Err(XfsError::InvalidGeometry);
         }
         let private_uuid = disk.uuid == crate::sb::FORMAT_UUID && disk.sectsize == 512;
-        if logstart == 0 || disk.logblocks == 0 {
+        if (logstart == 0) != inner.external_log().is_some() || disk.logblocks == 0 {
             // External log devices cannot be recovered through a single device.
-            if private_uuid && logstart == 0 && disk.logblocks == 0 {
+            if private_uuid
+                && logstart == 0
+                && disk.logblocks == 0
+                && inner.external_log().is_none()
+            {
                 return Ok(Self::private(inner));
             }
             return Err(XfsError::UnsupportedVersion);
         }
         let base = fsbno_to_byte(logstart, agblklog, disk.agblocks, bs)?;
         let len = u64::from(disk.logblocks) * bs;
-        if base.checked_add(len).is_none_or(|end| end > capacity)
+        let journal = inner.external_log().unwrap_or(&inner);
+        let limit = if logstart == 0 {
+            journal.size_bytes()
+        } else {
+            capacity
+        };
+        if base.checked_add(len).is_none_or(|end| end > limit)
             || len < 1024
-            || (base / bs) % u64::from(disk.agblocks) + u64::from(disk.logblocks)
-                > u64::from(disk.agblocks)
+            || logstart != 0
+                && (base / bs) % u64::from(disk.agblocks) + u64::from(disk.logblocks)
+                    > u64::from(disk.agblocks)
         {
             return Err(XfsError::InvalidGeometry);
         }
         let mut first = [0; 512];
-        inner.read_bytes(base, &mut first)?;
+        journal.read_bytes(base, &mut first)?;
         // An interrupted private checkpoint can leave an empty first sector
         // followed by live frames. A blank prefix alone cannot authorize RW.
         if first == [0; 512] {
@@ -220,13 +237,13 @@ impl<D: XfsBlockDevice> View<D> {
             let mut pos = 512;
             while pos < len {
                 let n = (len - pos).min(chunk.len() as u64) as usize;
-                inner.read_bytes(base + pos, &mut chunk[..n])?;
+                journal.read_bytes(base + pos, &mut chunk[..n])?;
                 if chunk[..n].iter().any(|b| *b != 0) {
                     return Err(XfsError::InvalidLogRecord);
                 }
                 pos += n as u64;
             }
-            if private_uuid {
+            if private_uuid && logstart != 0 {
                 return Ok(Self::private(inner));
             }
         }
@@ -254,7 +271,11 @@ impl<D: XfsBlockDevice> View<D> {
         if sb.log_incompat & !1 != 0 {
             return Err(XfsError::UnsupportedVersion);
         }
-        let overlay = replay::recover(&mut &inner, &sb)?;
+        let state = log::state(&mut &*journal, &sb)?;
+        if read_be_u64(raw, 16) != 0 && !matches!(state, log::LogState::Clean) {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        let overlay = replay::recover(&mut &inner, &sb, state)?;
         Ok(Self {
             inner,
             overlay,

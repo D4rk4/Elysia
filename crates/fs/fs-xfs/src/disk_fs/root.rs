@@ -207,6 +207,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let mut orphans = alloc::collections::BTreeSet::new();
         let sb = &self.sb;
         if !self.dev.native
+            || self.dev.inner.realtime().is_some()
             || sb.blocksize != 4096
             || sb.sectsize != 512
             || sb.inodesize != 512
