@@ -9,6 +9,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::Poll;
+
 /// Default inode mode bits for anonymous POSIX pipes (`0o0600`).
 pub const PIPE_INODE_MODE: u16 = 0o0600;
 
@@ -200,6 +204,207 @@ pub const fn decide_blocking_read(read_ready: bool, writer_gone: bool) -> Blocki
     }
 }
 
+/// Linux `POLLIN` event bit.
+pub const POLLIN_BIT: i16 = 0x0001;
+/// Linux `POLLOUT` event bit.
+pub const POLLOUT_BIT: i16 = 0x0004;
+/// Linux `POLLERR` event bit (always reported on write-end with no readers).
+pub const POLLERR_BIT: i16 = 0x0008;
+/// Linux `POLLHUP` event bit (always reported on read-end with no writers).
+pub const POLLHUP_BIT: i16 = 0x0010;
+/// Linux `POLLRDNORM` event bit.
+pub const POLLRDNORM_BIT: i16 = 0x0040;
+/// Linux `POLLWRNORM` event bit.
+pub const POLLWRNORM_BIT: i16 = 0x0100;
+
+/// Returns `true` when `requested` asks for read readiness (`POLLIN | POLLRDNORM`).
+#[must_use]
+pub const fn poll_wants_read(requested: i16) -> bool {
+    (requested & (POLLIN_BIT | POLLRDNORM_BIT)) != 0
+}
+
+/// Returns `true` when `requested` asks for write readiness (`POLLOUT | POLLWRNORM`).
+#[must_use]
+pub const fn poll_wants_write(requested: i16) -> bool {
+    (requested & (POLLOUT_BIT | POLLWRNORM_BIT)) != 0
+}
+
+/// Returns `true` when a `poll(2)` entry with negative `fd` must be ignored.
+#[must_use]
+pub const fn is_poll_fd_active(raw_fd: i32) -> bool {
+    raw_fd >= 0
+}
+
+/// Returns `true` when a poll with no event futures must stay `Pending`
+/// until timeout or signal instead of returning immediately with `revents = 0`.
+#[must_use]
+pub const fn empty_poll_wait_pending(has_hup_source: bool, requested_any: bool) -> bool {
+    !has_hup_source && !requested_any
+}
+
+/// Computes exact Linux `pipe_poll()` `revents` bits for a pipe or stream unix channel.
+///
+/// Guarantees:
+/// - Buffered data always raises requested `POLLIN | POLLRDNORM` even after writer close.
+/// - Closed writer (`writer_gone`) always raises `POLLHUP` regardless of `requested`,
+///   and does NOT synthesize spurious `POLLIN` when the buffer is empty.
+/// - Closed reader (`reader_gone`) on a writable end always raises `POLLERR`.
+#[must_use]
+pub const fn pipe_poll_revents(
+    can_read: bool,
+    can_write: bool,
+    has_data: bool,
+    has_space: bool,
+    writer_gone: bool,
+    reader_gone: bool,
+    requested: i16,
+) -> i16 {
+    let mut revents: i16 = 0;
+    if can_read && has_data {
+        revents |= requested & (POLLIN_BIT | POLLRDNORM_BIT);
+    }
+    if can_write && has_space {
+        revents |= requested & (POLLOUT_BIT | POLLWRNORM_BIT);
+    }
+    if can_read && writer_gone {
+        revents |= POLLHUP_BIT;
+    }
+    if can_write && reader_gone {
+        revents |= POLLERR_BIT;
+    }
+    revents
+}
+
+/// Waits until `read_fut` (data available) or `eof_fut` (writer closed),
+/// checking `read_fut` first so buffered data is observed before EOF.
+/// Returns `false` when `read_fut` resolved and `true` when `eof_fut` resolved.
+pub async fn wait_read_or_eof_with<R, G>(read_fut: R, eof_fut: G) -> bool
+where
+    R: Future<Output = ()>,
+    G: Future<Output = ()>,
+{
+    let mut rf = pin!(read_fut);
+    let mut gf = pin!(eof_fut);
+    poll_fn(|cx| {
+        if rf.as_mut().poll(cx).is_ready() {
+            Poll::Ready(false)
+        } else if gf.as_mut().poll(cx).is_ready() {
+            Poll::Ready(true)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Drains buffered bytes before waiting on `wait_eof`, re-attempting the
+/// non-blocking copy after wakeup so a page fault during copy-to-user never
+/// discards already-popped bytes on writer close.
+pub async fn read_pipe_blocking<E, TryRead, TryFut, Wait, WaitFut>(
+    mut try_read: TryRead,
+    mut wait_eof: Wait,
+) -> Result<usize, E>
+where
+    TryRead: FnMut() -> TryFut,
+    TryFut: Future<Output = Result<usize, E>>,
+    Wait: FnMut() -> WaitFut,
+    WaitFut: Future<Output = Result<bool, E>>,
+{
+    loop {
+        let n = try_read().await?;
+        if n > 0 {
+            return Ok(n);
+        }
+        let gone = wait_eof().await?;
+        let n = try_read().await?;
+        match decide_nonblock_read(n, gone) {
+            NonblockReadDecision::Bytes(b) => return Ok(b),
+            NonblockReadDecision::Eof => return Ok(0),
+            NonblockReadDecision::WouldBlock => {}
+        }
+    }
+}
+
+/// Polls a pipe or stream socket channel until [`pipe_poll_revents`] yields
+/// non-zero `revents`, ensuring `POLLHUP`/`POLLERR` are reported even when
+/// `requested == 0` and buffered data is never masked by hangup.
+///
+/// Accepts future factories so each wake cycle constructs fresh stack-pinned
+/// futures and never re-polls a completed single-shot `async fn` / `async {}`.
+#[allow(clippy::too_many_arguments)]
+pub async fn poll_pipe_channel<R, W, RC, WC, FR, FW, FRC, FWC, S>(
+    mut mk_read: FR,
+    mut mk_write: FW,
+    mut mk_rc: FRC,
+    mut mk_wc: FWC,
+    mut snapshot: S,
+    can_read: bool,
+    can_write: bool,
+    requested: i16,
+) -> i16
+where
+    FR: FnMut() -> R,
+    FW: FnMut() -> W,
+    FRC: FnMut() -> RC,
+    FWC: FnMut() -> WC,
+    R: Future<Output = ()>,
+    W: Future<Output = ()>,
+    RC: Future<Output = ()>,
+    WC: Future<Output = ()>,
+    S: FnMut() -> (bool, bool, bool, bool),
+{
+    loop {
+        let (has_data, has_space, writer_gone, reader_gone) = snapshot();
+        let rev = pipe_poll_revents(
+            can_read,
+            can_write,
+            has_data,
+            has_space,
+            writer_gone,
+            reader_gone,
+            requested,
+        );
+        if rev != 0 {
+            return rev;
+        }
+        let (mut rf, mut wf, mut rcf, mut wcf) = (
+            pin!(mk_read()),
+            pin!(mk_write()),
+            pin!(mk_rc()),
+            pin!(mk_wc()),
+        );
+        let (mut rf_done, mut wf_done, mut rcf_done, mut wcf_done) = (false, false, false, false);
+        poll_fn(|cx| {
+            let (d, s, wg, rg) = snapshot();
+            if pipe_poll_revents(can_read, can_write, d, s, wg, rg, requested) != 0 {
+                return Poll::Ready(());
+            }
+            if can_read {
+                if !rcf_done && rcf.as_mut().poll(cx).is_ready() {
+                    rcf_done = true;
+                }
+                if poll_wants_read(requested) && !rf_done && rf.as_mut().poll(cx).is_ready() {
+                    rf_done = true;
+                }
+            }
+            if can_write {
+                if !wcf_done && wcf.as_mut().poll(cx).is_ready() {
+                    wcf_done = true;
+                }
+                if poll_wants_write(requested) && !wf_done && wf.as_mut().poll(cx).is_ready() {
+                    wf_done = true;
+                }
+            }
+            if rf_done || wf_done || rcf_done || wcf_done {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 /// Decides the poll order for a pipe writer (check closed reader before write).
 #[must_use]
 pub const fn decide_write(reader_gone: bool, write_ready: bool) -> WritePoll {
@@ -241,6 +446,136 @@ mod tests {
         assert_eq!(decide_write(true, true), WritePoll::BrokenPipe);
         assert_eq!(decide_write(false, true), WritePoll::DataReady);
         assert_eq!(decide_write(false, false), WritePoll::Pending);
+    }
+
+    #[test]
+    fn pipe_poll_reports_data_with_hup_and_no_spurious_pollin_when_empty() {
+        let read_req = POLLIN_BIT | POLLRDNORM_BIT;
+        assert_eq!(
+            pipe_poll_revents(true, false, true, true, true, false, read_req),
+            POLLIN_BIT | POLLRDNORM_BIT | POLLHUP_BIT
+        );
+        assert_eq!(
+            pipe_poll_revents(true, false, false, true, true, false, read_req),
+            POLLHUP_BIT
+        );
+        assert_eq!(
+            pipe_poll_revents(true, false, false, true, true, false, 0),
+            POLLHUP_BIT
+        );
+        assert_eq!(
+            pipe_poll_revents(false, true, false, true, false, true, POLLOUT_BIT),
+            POLLOUT_BIT | POLLERR_BIT
+        );
+        assert_eq!(
+            pipe_poll_revents(false, true, false, false, false, true, 0),
+            POLLERR_BIT
+        );
+        assert!(!is_poll_fd_active(-1));
+        assert!(is_poll_fd_active(3));
+        assert!(empty_poll_wait_pending(false, false));
+        assert!(!empty_poll_wait_pending(false, true));
+        assert!(poll_wants_read(POLLRDNORM_BIT));
+        assert!(poll_wants_write(POLLWRNORM_BIT));
+    }
+
+    #[test]
+    fn async_read_pipe_blocking_and_poll_pipe_channel_semantics() {
+        use core::cell::Cell;
+        use core::future::poll_fn;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+
+        let w = Waker::noop().clone();
+        let mut cx = Context::from_waker(&w);
+
+        // `read_pipe_blocking` delivers popped bytes even when EOF is already ready.
+        let calls = Cell::new(0u8);
+        let mut rfut = pin!(read_pipe_blocking::<(), _, _, _, _>(
+            || async {
+                let n = calls.get();
+                calls.set(n + 1);
+                Ok(if n == 1 { 6 } else { 0 })
+            },
+            || async { Ok(true) },
+        ));
+        assert_eq!(rfut.as_mut().poll(&mut cx), Poll::Ready(Ok(6)));
+
+        // `poll_pipe_channel` stays Pending when requested == 0 and no hangup occurred.
+        let writer_gone = Cell::new(false);
+        let has_data = Cell::new(false);
+        let mut pfut = pin!(poll_pipe_channel(
+            || {
+                poll_fn(|_| {
+                    if has_data.get() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+            core::future::pending,
+            || {
+                poll_fn(|_| {
+                    if writer_gone.get() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+            core::future::pending,
+            || (has_data.get(), true, writer_gone.get(), false),
+            true,
+            false,
+            0,
+        ));
+        assert_eq!(pfut.as_mut().poll(&mut cx), Poll::Pending);
+        has_data.set(true);
+        assert_eq!(pfut.as_mut().poll(&mut cx), Poll::Pending);
+        writer_gone.set(true);
+        assert_eq!(pfut.as_mut().poll(&mut cx), Poll::Ready(POLLHUP_BIT));
+
+        // Data + closed writer reports POLLIN | POLLHUP.
+        let mut pfut2 = pin!(poll_pipe_channel(
+            || poll_fn(|_| Poll::Ready(())),
+            core::future::pending,
+            || poll_fn(|_| Poll::Ready(())),
+            core::future::pending,
+            || (true, true, true, false),
+            true,
+            false,
+            POLLIN_BIT,
+        ));
+        assert_eq!(
+            pfut2.as_mut().poll(&mut cx),
+            Poll::Ready(POLLIN_BIT | POLLHUP_BIT)
+        );
+
+        // Regression (#6665): single-shot `async {}` future completes while snapshot()
+        // transiently reports `has_data = false`; must recreate fresh future instead of
+        // re-polling the completed future and panicking.
+        let snap_calls = Cell::new(0u8);
+        let mk_calls = Cell::new(0u8);
+        let mut pfut3 = pin!(poll_pipe_channel(
+            || {
+                mk_calls.set(mk_calls.get() + 1);
+                async {}
+            },
+            core::future::pending,
+            core::future::pending,
+            core::future::pending,
+            || {
+                let n = snap_calls.get();
+                snap_calls.set(n + 1);
+                (n >= 3, true, false, false)
+            },
+            true,
+            false,
+            POLLIN_BIT,
+        ));
+        assert_eq!(pfut3.as_mut().poll(&mut cx), Poll::Ready(POLLIN_BIT));
+        assert_eq!(mk_calls.get(), 2);
     }
 
     #[test]
@@ -455,5 +790,37 @@ mod kani_proofs {
             assert_eq!(c.readers, r + usize::from(can_read));
             assert_eq!(c.writers, w + usize::from(can_write));
         }
+    }
+
+    #[kani::proof]
+    fn kani_pipe_poll_revents_preserves_drain_and_hup() {
+        let can_read: bool = kani::any();
+        let can_write: bool = kani::any();
+        let has_data: bool = kani::any();
+        let has_space: bool = kani::any();
+        let writer_gone: bool = kani::any();
+        let reader_gone: bool = kani::any();
+        let req: i16 = kani::any();
+        let rev = pipe_poll_revents(
+            can_read,
+            can_write,
+            has_data,
+            has_space,
+            writer_gone,
+            reader_gone,
+            req,
+        );
+        assert_eq!((rev & POLLHUP_BIT) != 0, can_read && writer_gone);
+        assert_eq!((rev & POLLERR_BIT) != 0, can_write && reader_gone);
+        if can_read && has_data && (req & POLLIN_BIT) != 0 {
+            assert!((rev & POLLIN_BIT) != 0);
+        }
+        if can_read && !has_data {
+            assert!((rev & (POLLIN_BIT | POLLRDNORM_BIT)) == 0);
+        }
+        assert_eq!(is_poll_fd_active(-1), false);
+        assert!(is_poll_fd_active(0));
+        assert!(empty_poll_wait_pending(false, false));
+        assert!(!empty_poll_wait_pending(true, false));
     }
 }
