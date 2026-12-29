@@ -265,7 +265,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let di = self.read_inode(ino)?;
         if di.nlink == 0
             || !matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
-            || (di.forkoff != 0 && di.aformat != 1)
+            || (di.forkoff != 0
+                && di.aformat != 1
+                && !(di.aformat == 2 && di.afork.iter().all(|&b| b == 0)))
             || (di.ftype() == FileType::Symlink && di.format != 1)
         {
             return Err(XfsError::UnsupportedVersion);

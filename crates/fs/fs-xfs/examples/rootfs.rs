@@ -12,13 +12,14 @@ fn main() {
         let ino = v.view().unwrap().lookup(r, "linux").unwrap();
         assert_eq!(v.view().unwrap().read(ino, 0, 64).unwrap(), b"linux data");
         v.transaction(|e| {
-            e.write(ino, 6, b"edit")?;
+            e.write(ino, 6, b"edit")
+                .expect("write previously created Linux file");
             Ok(())
         })
         .unwrap();
     } else {
         let d = v.transaction(|e| e.mkdir(r, "home", 0o755)).unwrap();
-        for n in 0..8 {
+        for n in 0..52 {
             v.transaction(|e| {
                 for i in 0..10 {
                     let ino = e.create(d, &format!("file-{n}-{i}"), 0o644)?;
@@ -37,6 +38,15 @@ fn main() {
         })
         .unwrap();
         v.fsync(ino).unwrap();
+        let frag = v.transaction(|e| e.create(r, "sparse", 0o600)).unwrap();
+        v.transaction(|e| {
+            e.setxattr(frag, "user.type", b"fragmented")?;
+            for i in 0..510u64 {
+                e.write(frag, 8192 * i, &[i as u8])?;
+            }
+            Ok(())
+        })
+        .expect("multi-level extents");
     }
     v.unmount().unwrap();
 }

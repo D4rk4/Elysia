@@ -398,3 +398,52 @@ fn rootfs_inode_growth_and_names() {
     assert_eq!(fs.readdir(root).unwrap().len(), 78);
     fs.fsck_invariants().unwrap();
 }
+
+#[test]
+fn rootfs_node_directory_lookup_remount() {
+    let mut t = trace();
+    let mut larger = DiskXfs::format(MemBlockDevice::new(4096 * 256), 4096, 512, 2, 128, 64)
+        .unwrap()
+        .into_device()
+        .into_inner();
+    unmount(&mut larger);
+    t.dev = MemBlockDevice::from_vec(larger);
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    for k in 0..52 {
+        v.transaction(|e| {
+            for i in 0..10 {
+                e.create(root, &format!("entry-{}", k * 10 + i), 0o600)?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("batch {k}: {e:?}"));
+    }
+    let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(fs.readdir(root).unwrap().len(), 520);
+    assert!(fs.lookup(root, "entry-519").is_ok());
+    fs.fsck_invariants().unwrap();
+}
+
+#[test]
+fn rootfs_bmbt_promotion_shrink_and_reclaim() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let ino = v
+        .transaction(|e| e.create(root, "fragmented", 0o644))
+        .unwrap();
+    let before = v.view().unwrap().statfs().fdblocks;
+    v.transaction(|e| {
+        for i in 0..30 {
+            e.write(ino, i * 8192, &[i as u8])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(v.view().unwrap().getattr(ino).unwrap().nblocks, 31);
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(v.view().unwrap().read(ino, 29 * 8192, 1).unwrap(), [29]);
+    v.transaction(|e| e.truncate(ino, 0)).unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before);
+}

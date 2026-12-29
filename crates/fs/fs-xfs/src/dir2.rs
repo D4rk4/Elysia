@@ -160,7 +160,7 @@ pub fn decode_sf_dir(buf: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsError> {
 }
 
 #[inline]
-const fn dir_entry_aligned_len(name_len: usize) -> usize {
+pub(crate) const fn dir_entry_aligned_len(name_len: usize) -> usize {
     // 8 (ino) + 1 (namelen) + name_len + 1 (ftype) + 2 (tag), rounded up to 8 bytes.
     (8 + 1 + name_len + 1 + 2).next_multiple_of(8)
 }
@@ -275,7 +275,9 @@ pub fn encode_dir3_data_block(
 
     let mut off = XFS_DIR3_DATA_HDR_SIZE;
     for e in entries {
-        validate_name(&e.name)?;
+        if e.ftype != FileType::Directory || !matches!(e.name.as_str(), "." | "..") {
+            validate_name(&e.name)?;
+        }
         let len = dir_entry_aligned_len(e.name.len());
         if off + len > blocksize {
             return Err(XfsError::NoSpace);

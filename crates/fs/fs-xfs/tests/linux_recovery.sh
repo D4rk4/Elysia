@@ -138,14 +138,22 @@ mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
 cargo run --offline --quiet --example rootfs -- "$oracle"
 xfs_repair -n "$oracle"
 mount_image "$oracle" rw
-[[ $(find "$mnt/home" -type f | wc -l) == 78 ]]
+[[ $(find "$mnt/home" -type f | wc -l) == 518 ]]
 [[ $(cat "$mnt/home/file-7-9") == rootfs ]]
 python3 - "$mnt/home/file-7-9" <<'PY'
 import os,sys
 assert os.getxattr(sys.argv[1],"user.origin")==b"AgeNTOS"
 PY
+python3 - "$mnt/sparse" <<'PY2'
+import sys
+with open(sys.argv[1],"rb") as file:
+    for i in range(510):
+        assert file.read(8192)==bytes([i%256])+bytes(8191 if i<509 else 0)
+PY2
 printf 'linux data' > "$mnt/linux"
+linux_ino=$(stat -c '%i' "$mnt/linux")
 umount "$mnt"
+xfs_db -r -c "inode $linux_ino" -c 'p core' "$oracle"
 cargo run --offline --quiet --example rootfs -- "$oracle" check-linux
 mount_image "$oracle" ro
 [[ $(cat "$mnt/linux") == "linux edit" ]]

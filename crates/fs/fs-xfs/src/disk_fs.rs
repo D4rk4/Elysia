@@ -5,6 +5,7 @@
 //! directory (`SF`, `XDB3`, `XDD3`), shortform extended attributes (`attr` fork),
 //! v3 dinodes, and internal `XLOG` journal frames straight to the backing block device.
 
+mod layout;
 mod root;
 use crate::XfsError;
 use crate::ag::{XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC};
@@ -1704,6 +1705,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         map.insert(name.to_string(), value.to_vec());
         let inodesize = usize::from(self.sb.inodesize);
         let lit = inodesize - DINODE_V3_DFORK_OFF;
+        if self.ongoing() && di.format == 3 && di.forkoff == 0 {
+            return Err(XfsError::NoSpace);
+        }
         let used_d = used_dfork_len(&di);
         // Reserve minimum aligned space for data fork and store attr fork after it.
         let new_forkoff_bytes = if di.forkoff == 0 {
@@ -1741,6 +1745,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             return Err(XfsError::NotFound);
         }
         if map.is_empty() {
+            if self.ongoing() && di.format == 3 {
+                return Err(XfsError::UnsupportedVersion);
+            }
             di.forkoff = 0;
             di.aformat = 2; // XFS_DINODE_FMT_EXTENTS (default empty attr fork)
             di.afork.clear();
@@ -2079,6 +2086,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         if self.ongoing() {
             let mut dead = self.read_inode(ino)?;
+            self.drop_maps(&dead)?;
             dead.mode = 0;
             dead.nlink = 0;
             dead.format = 2;
@@ -2127,6 +2135,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     fn store_data_extents(&mut self, di: &mut RawDinode, exts: &[Extent]) -> Result<(), XfsError> {
+        if self.ongoing() {
+            return self.rebuild_maps(di, exts);
+        }
         let max_d = di.max_dfork_len(usize::from(self.sb.inodesize));
         let inline_cap = max_d / 16;
         if exts.len() <= inline_cap {
@@ -2212,11 +2223,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if self.dev.batch.is_some() && !self.ongoing() {
             return Err(XfsError::NoSpace);
         }
-        if self.ongoing()
-            && di.format != 1
-            && (di.size != 4096 || di.nblocks != 1 || di.format != 2)
-        {
-            return Err(XfsError::UnsupportedVersion);
+        if self.ongoing() {
+            return self.rebuild_dir(di, parent_ino, entries);
         }
         // Promote or update single-block `XDB3` directory.
         let bs = u64::from(self.sb.blocksize);

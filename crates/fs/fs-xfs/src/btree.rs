@@ -498,6 +498,18 @@ pub(crate) fn read_bmbt<D: crate::block_dev::XfsBlockDevice>(
     uuid: &[u8; 16],
     nextents: u32,
 ) -> Result<Vec<Extent>, XfsError> {
+    walk_bmbt(dev, sb, agblklog, root, ino, uuid, nextents).map(|(exts, _)| exts)
+}
+
+pub(crate) fn walk_bmbt<D: crate::block_dev::XfsBlockDevice>(
+    dev: &D,
+    sb: &crate::sb::Superblock,
+    agblklog: u8,
+    root: &[u8],
+    ino: u64,
+    uuid: &[u8; 16],
+    nextents: u32,
+) -> Result<(Vec<Extent>, Vec<u64>), XfsError> {
     if root.len() < 4 {
         return Err(XfsError::BufferTooShort);
     }
@@ -590,7 +602,7 @@ pub(crate) fn read_bmbt<D: crate::block_dev::XfsBlockDevice>(
     if out.len() != expected {
         return Err(XfsError::InvalidGeometry);
     }
-    Ok(out)
+    Ok((out, visited.into_iter().collect()))
 }
 
 /// Decodes a `bnobt`/`cntbt` child pointer list from an internal (level > 0) short-form block.
