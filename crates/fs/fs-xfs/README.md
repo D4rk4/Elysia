@@ -56,7 +56,7 @@ is reused. `sync` and `fsync` flush the whole volume. I/O failure during
 submission shuts down the handle. Reopen a copy to determine which version
 committed. A returned error after submission can still mean a durable commit.
 
-Use `pin` and `close` for regular files that must survive unlink or rename
+Use `pin` and `close` for regular files and directories that must survive unlink or rename
 over an open destination. Last close reclaims storage. The next writable mount
 scans AGI unlinked lists after a crash. `Edit::set_times` accepts timestamps
 from the caller, including nanoseconds. The library has no clock.
@@ -74,14 +74,14 @@ explicitly before deployment. Default mkfs features vary.
 | Area | Support and current limits |
 | --- | --- |
 | Transactions and replay | Committed buffer, inode and inode-create records, cancellations, LSN and CRC handling, log wrap and external devices. Read-only replay can tolerate torn tails. Writable recovery can replace a final torn two-sector record when the recovered boundary matches exactly. |
-| Deferred work | Classic 64-bit EFI free intents with EFD completion on volumes without quotas, reflink or rmapbt. Other unresolved work, including mapping, refcount, reverse-map and attribute intents, can prevent writable recovery. Dirty quota log items are unsupported. |
+| Deferred work | Packed EFI32 and EFI64 with checked free ranges, CUI increment/decrement and RUI map/unmap (including shared) for written regular data when inode maps prove the prior tree state. Limited to 128 extents per intent and 4096 pending extents. Pending quota work, overlapping changes to one tree, COW staging, conversion, BUI, XMI and ATTRI can prevent recovery. |
 | Allocation | New 64-inode chunks, reclamation of unused 32-inode halves with `trim_inode_clusters`, multilevel free-space and inode trees, BMBT growth and shrink, sparse and unwritten ranges, partial writes, truncate, hole punching and fallocate. Repacking is bounded to 1020 extra AG tree blocks and 4096 BMBT blocks per level. |
 | Namespace | UTF-8 string API, regular files, directories, inline symlinks, hard links and atomic rename with optional replacement. Shortform, block, leaf and one node level of directory indexes with one free-space block. |
 | Attributes | Shortform and one attribute leaf in one contiguous mapping. Remote values up to 64 KiB. No general attribute node tree. |
 | Sharing | Reflink of written data, copy-on-write updates, multilevel refcount and reverse-map trees. No pending Linux COW staging reservations. |
-| Quotas | Existing checked user quota records, block and inode accounting, hard limits. No quota initialization, group or project quotas, soft-limit grace timers or realtime quotas. |
-| Growth and repair | `grow` extends a pre-expanded device to whole AG boundaries, up to 128 new groups per call. `repair_counters` recomputes superblock totals and replaces damaged secondary checksums only with matching geometry and UUID on a clean volume. Damaged trees and primary headers require other repair tools. |
-| Realtime | Read direct extents and create or replace a whole realtime file with `replace_realtime`. Classic one-block bitmap and summary, one block per extent, contiguous allocation, no quotas, reflink or reverse maps. Ordinary edits reject realtime files. |
+| Quotas | Checked user, group and project quotas with first allocation, transfers, block and inode hard limits. No grace timers, project inheritance or realtime quotas. |
+| Growth and repair | `grow` extends a pre-expanded device by up to 128 whole AGs. On clean copies, `repair_counters` recomputes totals, replaces damaged secondary checksums with matching geometry and UUID, and reconstructs checksum-damaged single-leaf cntbt and finobt roots from valid bnobt and inobt trees. Ambiguous identities, damaged primary trees and conflicting valid records require offline investigation. |
+| Realtime | Read direct extents and create or replace a whole realtime file with `replace_realtime`. Classic layout, up to 1024 bitmap pages, multiple summary pages, 1–4096 blocks per extent. Requires contiguous allocation without quotas, reflink or reverse maps. Ordinary edits reject realtime files. |
 
 Unsupported write layouts include sparse holes smaller than one 16 KiB
 inode cluster, separate metadata
@@ -91,11 +91,22 @@ inode formats, resource limits or unsupported log records.
 
 ## Resource and concurrency limits
 
-The write path stages at most 16 MiB, including metadata. New storage must
-be available for copy-on-write. The live log and replay overlay each have a
-128 MiB limit. Additional memory is needed for copies, the AG and ownership
-maps, and the encoded log. Writable mount and commits scan the volume and
-repack trees. Large volumes and frequent small writes can be expensive.
+The native writer stages up to 64 MiB by default, including metadata.
+`RootVolume::set_staging_limit` adjusts the budget per mount. The log still
+has to fit the metadata and the copy-on-write data needs free space. The
+live log and replay overlay each have a 128 MiB limit. Mount runs full
+validation. Classic commits snapshot and repack touched groups only. Growth,
+quotas, realtime and shared ownership can still require full verification.
+
+Any number of producers can assemble owned `WriteBatch` groups independently.
+A kernel can submit them to its own commit task using `WriteBatch::commit`.
+With `std`, `WriteQueue::start` owns the volume on a worker thread. Call
+`sender().submit(batch)` to enqueue without waiting for disk I/O, then check
+each receipt with `wait` or `try_wait`. Submission consumes the group even
+when the queue is full. An empty group is a flush fence. `shutdown` drains
+accepted requests and unmounts. XLOG commits remain serialized. Capacity
+counts pending groups, so producers should also bound their input sizes.
+
 `CachedDevice::new(device, pages)` bounds the read cache in 4 KiB pages.
 With `std`, an outer reader/writer lock can allow shared readers. The
 `no_std` cache uses interior mutability and requires external serialization.
@@ -120,8 +131,14 @@ copies this crate to a temporary directory to isolate workspace dependencies.
   `ELYSIA_XFS_LINUX_TEST=1 bash tests/linux_recovery.sh`. The script only
   uses fresh temporary files. Exit 77 means skipped. It checks both replay
   directions, mounts with and without recovery, alternates Rust and Linux
-  writes and runs `xfs_repair -n` on clean copies. The scope is a selected
-  set of scenarios, with no full xfstests or AgeNTOS boot coverage.
+  writes and runs `xfs_repair -n` on clean copies. Run
+  `ELYSIA_XFS_LINUX_TEST=1 bash tests/quota_rt.sh` for the extra quota and
+  realtime device scenarios.
+- `tests/fuse/run.sh` targets a disposable hosted runner only. It mounts
+  the Rust implementation through FUSE, checks five regressions, and on success attempts the xfstests auto
+  group with a 15-minute budget. This exercises the adapter as well as the
+  writer. Kernel XFS ioctls, a full xfstests pass and guest boot are separate
+  requirements. Treat skips, failures and timeouts explicitly.
 
 ## Attribution
 

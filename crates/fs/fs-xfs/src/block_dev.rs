@@ -101,24 +101,28 @@ impl MemBlockDevice {
     }
 }
 
+impl MemBlockDevice {
+    fn range(&self, offset: u64, len: usize) -> Result<core::ops::Range<usize>, XfsError> {
+        let end = check_io_bounds(offset, len, self.size_bytes())?;
+        // Both limits are bounded by the backing Vec's length.
+        Ok(offset as usize..end as usize)
+    }
+}
+
 impl XfsBlockDevice for MemBlockDevice {
     fn size_bytes(&self) -> u64 {
         self.data.len() as u64
     }
 
     fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), XfsError> {
-        let end = check_io_bounds(offset, out.len(), self.size_bytes())?;
-        let start = usize::try_from(offset).map_err(|_| XfsError::Overflow)?;
-        let stop = usize::try_from(end).map_err(|_| XfsError::Overflow)?;
-        out.copy_from_slice(&self.data[start..stop]);
+        let range = self.range(offset, out.len())?;
+        out.copy_from_slice(&self.data[range]);
         Ok(())
     }
 
     fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), XfsError> {
-        let end = check_io_bounds(offset, data.len(), self.size_bytes())?;
-        let start = usize::try_from(offset).map_err(|_| XfsError::Overflow)?;
-        let stop = usize::try_from(end).map_err(|_| XfsError::Overflow)?;
-        self.data[start..stop].copy_from_slice(data);
+        let range = self.range(offset, data.len())?;
+        self.data[range].copy_from_slice(data);
         Ok(())
     }
 
@@ -206,7 +210,7 @@ pub struct CachedDevice<D> {
     inner: D,
     slots: Vec<CacheSlot>,
 }
-type Page = Option<(u64, alloc::boxed::Box<[u8; 4096]>)>;
+type Page = Option<(u64, Vec<u8>)>;
 #[cfg(feature = "std")]
 type CacheSlot = std::sync::Mutex<Page>;
 #[cfg(not(feature = "std"))]
@@ -270,9 +274,13 @@ impl<D: XfsBlockDevice> XfsBlockDevice for CachedDevice<D> {
             let n = (4096 - at).min(out.len());
             self.update(page, |slot| {
                 if slot.as_ref().map(|(p, _)| *p) != Some(page) {
-                    let mut data = alloc::boxed::Box::new([0; 4096]);
+                    // Allocate only the mapped portion of a final page. A
+                    // failed allocation must leave the previous slot intact.
                     let len = (self.inner.size_bytes() - page * 4096).min(4096) as usize;
-                    self.inner.read_bytes(page * 4096, &mut data[..len])?;
+                    let mut data = Vec::new();
+                    data.try_reserve_exact(len).map_err(|_| XfsError::NoSpace)?;
+                    data.resize_with(len, u8::default);
+                    self.inner.read_bytes(page * 4096, &mut data)?;
                     *slot = Some((page, data));
                 }
                 out[..n].copy_from_slice(&slot.as_ref().unwrap().1[at..at + n]);
@@ -310,6 +318,17 @@ pub struct DeviceSet<D> {
     /// Separate realtime data region.
     pub realtime: Option<D>,
 }
+fn write_aux<D: XfsBlockDevice>(
+    device: &mut Option<D>,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<(), XfsError> {
+    device
+        .as_mut()
+        .ok_or(XfsError::UnsupportedVersion)?
+        .write_bytes(offset, bytes)
+}
+
 impl<D: XfsBlockDevice> XfsBlockDevice for DeviceSet<D> {
     fn size_bytes(&self) -> u64 {
         self.data.size_bytes()
@@ -324,16 +343,10 @@ impl<D: XfsBlockDevice> XfsBlockDevice for DeviceSet<D> {
         self.log.as_ref().map(|d| d as &dyn XfsBlockDevice)
     }
     fn write_external_log(&mut self, off: u64, bytes: &[u8]) -> Result<(), XfsError> {
-        self.log
-            .as_mut()
-            .ok_or(XfsError::UnsupportedVersion)?
-            .write_bytes(off, bytes)
+        write_aux(&mut self.log, off, bytes)
     }
     fn write_realtime(&mut self, o: u64, d: &[u8]) -> Result<(), XfsError> {
-        self.realtime
-            .as_mut()
-            .ok_or(XfsError::UnsupportedVersion)?
-            .write_bytes(o, d)
+        write_aux(&mut self.realtime, o, d)
     }
     fn realtime(&self) -> Option<&dyn XfsBlockDevice> {
         self.realtime.as_ref().map(|d| d as &dyn XfsBlockDevice)

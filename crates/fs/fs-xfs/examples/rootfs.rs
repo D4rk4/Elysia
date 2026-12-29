@@ -54,6 +54,12 @@ fn main() {
         }
         return;
     }
+    if env::args().nth(2).as_deref() == Some("repair") {
+        assert!(RootVolume::mount(FileBlockDevice::open_read_only(&path).unwrap()).is_err());
+        let d = RootVolume::repair_counters(FileBlockDevice::open(&path).unwrap()).unwrap();
+        RootVolume::mount(d).unwrap().unmount().unwrap();
+        return;
+    }
     let mut v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).expect("open root");
     let r = v.view().unwrap().superblock().rootino;
     if env::args().nth(2).as_deref() == Some("trim") {

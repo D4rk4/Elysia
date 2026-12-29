@@ -946,3 +946,292 @@ fn mkfs_in_progress_root_placeholder_is_secondary_only() {
         assert_eq!(RootVolume::mount(MemBlockDevice::from_vec(img)).is_ok(), ok);
     }
 }
+
+#[test]
+fn transaction_group_rejects_bad_member_without_io() {
+    use fs_xfs::disk_fs::WriteBatch;
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    let mut group = WriteBatch::default();
+    group.write(r, 0, b"cannot write to directory".to_vec());
+    assert!(group.commit(&mut v).is_err());
+    assert!(v.unmount().unwrap().writes.is_empty());
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn concurrent_producers_and_shutdown_drain_committed_groups() {
+    use fs_xfs::disk_fs::{WriteBatch, WriteQueue};
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    let ino = v.transaction(|e| e.create(r, "shared", 0o644)).unwrap();
+    let q = WriteQueue::start(v, 8).unwrap();
+    let send = q.sender();
+    let mut bad = WriteBatch::default();
+    bad.write(ino, 0, vec![42; 128]);
+    bad.write(r, 0, vec![0]);
+    assert!(send.submit(bad).unwrap().wait().is_err());
+    let tickets: Vec<_> = (0..6u8)
+        .map(|id| {
+            let w = send.clone();
+            std::thread::spawn(move || {
+                let mut b = WriteBatch::default();
+                b.write(ino, u64::from(id) * 8, vec![id; 4]);
+                b.write(ino, u64::from(id) * 8 + 4, vec![id + 1; 4]);
+                w.submit(b).unwrap()
+            })
+        })
+        .collect();
+    let mut tickets: Vec<_> = tickets.into_iter().map(|t| t.join().unwrap()).collect();
+    let mut fence = send.submit(WriteBatch::default()).unwrap();
+    let first = tickets.pop().unwrap();
+    assert_eq!(first.wait().unwrap(), 8);
+    let device = q.shutdown().unwrap();
+    assert_eq!(fence.try_wait().unwrap(), Some(0));
+    assert!(send.submit(WriteBatch::default()).is_err());
+    for ticket in tickets {
+        assert_eq!(ticket.wait().unwrap(), 8);
+    }
+    let v = RootVolume::mount(device).unwrap();
+    let want: Vec<u8> = (0..6)
+        .flat_map(|i| [i, i, i, i, i + 1, i + 1, i + 1, i + 1])
+        .collect();
+    assert_eq!(v.view().unwrap().read(ino, 0, 256).unwrap(), want);
+    v.view().unwrap().fsck_invariants().unwrap();
+}
+
+#[test]
+fn offline_rebuilds_bad_cntbt_only_with_proven_identity() {
+    use fs_xfs::crc32c::xfs_write_crc;
+    let at = 2 * 4096;
+    let mut broken = trace().dev.into_inner();
+    broken[at + 59] ^= 1;
+    assert!(RootVolume::mount(MemBlockDevice::from_vec(broken.clone())).is_err());
+    let rebuilt = RootVolume::repair_counters(MemBlockDevice::from_vec(broken.clone())).unwrap();
+    let mut v = RootVolume::mount(rebuilt).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    v.transaction(|e| e.create(r, "ok", 0o600)).unwrap();
+    v.view().unwrap().fsck_invariants().unwrap();
+    for field in [0, 4, 8, 16, 32, 48, 59] {
+        let mut bad = broken.clone();
+        if field == 59 {
+            // A valid but conflicting tree needs an offline expert decision.
+            xfs_write_crc(&mut bad[at..at + 4096], 52);
+        } else {
+            bad[at + field] ^= 1;
+        }
+        let mut t = trace();
+        t.dev = MemBlockDevice::from_vec(bad);
+        assert!(RootVolume::repair_counters(&mut t).is_err());
+        assert!(t.writes.is_empty());
+    }
+}
+
+#[test]
+fn native_chaos_randomized_lost_and_reordered_checkpoints() {
+    let mut seed = 0xcafe_beef_9876_5432u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let ino = v.transaction(|e| e.create(root, "a", 0o644)).unwrap();
+    let t = v.unmount().unwrap();
+    let mut name = "a";
+    let mut expected = Vec::<u8>::new();
+    for step in 0..96u8 {
+        t.writes.clear();
+        t.barriers.clear();
+        let mut crashed = t.dev.clone();
+        let mut after = expected.clone();
+        let target = if name == "a" { "b" } else { "a" };
+        let mut v = RootVolume::mount(&mut *t).unwrap();
+        let at = (next() as usize) % 12500;
+        let size = (next() as usize) % 4100 + 1;
+        v.transaction(|e| {
+            match next() % 4 {
+                0 => {
+                    e.truncate(ino, at as u64)?;
+                    after.resize(at, 0);
+                }
+                1 => {
+                    e.punch_hole(ino, at as u64, size as u64)?;
+                    let end = (at + size).min(after.len());
+                    if at < end {
+                        after[at..end].fill(0);
+                    }
+                }
+                _ => {
+                    if after.len() < at + size {
+                        after.resize(at + size, 0);
+                    }
+                    after[at..at + size].fill(step);
+                    e.write(ino, at as u64, &after[at..at + size])?;
+                }
+            }
+            e.rename(root, name, root, target, true)?;
+            let scratch = e.create(root, "scratch", 0o600)?;
+            e.write(scratch, 0, b"temporary")?;
+            e.unlink(root, "scratch")
+        })
+        .unwrap();
+        v.unmount().unwrap();
+        // Keep all writes up to a completed flush. Drop an arbitrary subset
+        // of the following home writes, preserving order at the same address.
+        let commit = t.barriers[3];
+        let committed = next() % 3 != 0;
+        let durable = if committed { commit } else { t.barriers[2] };
+        for (off, bytes) in &t.writes[..durable] {
+            crashed.write_bytes(*off, bytes).unwrap();
+        }
+        if committed {
+            let mut selected: Vec<_> = (commit..t.barriers[4])
+                .filter(|_| next() & 1 == 1)
+                .collect();
+            for i in (1..selected.len()).rev() {
+                selected.swap(i, (next() as usize) % (i + 1));
+            }
+            for i in selected {
+                let (off, bytes) = &t.writes[i];
+                crashed.write_bytes(*off, bytes).unwrap();
+            }
+            name = target;
+            expected = after;
+        }
+        let recovered = RootVolume::mount(crashed).unwrap_or_else(|e| panic!("step {step}: {e:?}"));
+        let fs = recovered.view().unwrap();
+        assert_eq!(fs.lookup(root, name), Ok(ino), "step {step}");
+        assert_eq!(
+            fs.lookup(root, if name == "a" { "b" } else { "a" }),
+            Err(XfsError::NotFound)
+        );
+        assert_eq!(fs.lookup(root, "scratch"), Err(XfsError::NotFound));
+        assert_eq!(fs.read(ino, 0, 18000).unwrap(), expected, "step {step}");
+        fs.fsck_invariants().unwrap();
+        t.dev = recovered.unmount().unwrap();
+    }
+}
+
+#[test]
+fn nested_parent_follows_move() {
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    let (a, b) = v
+        .transaction(|e| {
+            let a = e.mkdir(r, "a", 0o755)?;
+            let b = e.mkdir(a, "nested", 0o755)?;
+            Ok((a, b))
+        })
+        .unwrap();
+    assert_eq!(v.view().unwrap().readdir_with_parent(b).unwrap().0, Some(a));
+    v.transaction(|e| e.rename(a, "nested", r, "moved", false))
+        .unwrap();
+    let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(fs.readdir_with_parent(b).unwrap().0, Some(r));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn asynchronous_queue_bounds_and_flush_error() {
+    use fs_xfs::disk_fs::{WriteBatch, WriteQueue};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+    for (n, valid) in [(0, false), (1, true), (65536, true), (65537, false)] {
+        let v = RootVolume::mount(trace().dev).unwrap();
+        let q = WriteQueue::start(v, n);
+        assert_eq!(q.is_ok(), valid);
+        if let Ok(q) = q {
+            q.shutdown().unwrap();
+        }
+    }
+    struct Gate {
+        dev: MemBlockDevice,
+        entered: Sender<()>,
+        resume: Receiver<()>,
+        first: bool,
+    }
+    impl XfsBlockDevice for Gate {
+        fn size_bytes(&self) -> u64 {
+            self.dev.size_bytes()
+        }
+        fn read_bytes(&self, off: u64, buf: &mut [u8]) -> Result<(), XfsError> {
+            self.dev.read_bytes(off, buf)
+        }
+        fn write_bytes(&mut self, off: u64, buf: &[u8]) -> Result<(), XfsError> {
+            self.dev.write_bytes(off, buf)
+        }
+        fn flush(&mut self) -> Result<(), XfsError> {
+            if self.first {
+                self.first = false;
+                return Ok(());
+            }
+            self.entered.send(()).unwrap();
+            self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(XfsError::InvalidLogRecord)
+        }
+    }
+    let (entered, started) = channel();
+    let (release, resume) = channel();
+    let volume = RootVolume::mount(Gate {
+        dev: trace().dev,
+        entered,
+        resume,
+        first: true,
+    })
+    .unwrap();
+    let q = WriteQueue::start(volume, 1).unwrap();
+    let tx = q.sender();
+    let mut pending = tx.submit(WriteBatch::default()).unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(pending.try_wait(), Ok(None));
+    let second = tx.submit(WriteBatch::default()).unwrap();
+    assert!(matches!(
+        tx.submit(WriteBatch::default()),
+        Err(XfsError::NoSpace)
+    ));
+    release.send(()).unwrap();
+    assert_eq!(pending.wait(), Err(XfsError::InvalidLogRecord));
+    assert_eq!(second.wait(), Err(XfsError::InvalidLogRecord));
+    assert!(q.shutdown().is_err());
+}
+
+#[test]
+fn open_replaced_directory_lives_until_last_close_or_recovery() {
+    for cross in [false, true] {
+        let mut v = RootVolume::mount(trace().dev).unwrap();
+        let r = v.view().unwrap().superblock().rootino;
+        let (p, a, b) = v
+            .transaction(|e| {
+                let p = if cross { e.mkdir(r, "p", 0o755)? } else { r };
+                let a = e.mkdir(r, "a", 0o755)?;
+                let b = e.mkdir(p, "b", 0o755)?;
+                Ok((p, a, b))
+            })
+            .unwrap();
+        let free = v.view().unwrap().statfs().ifree;
+        v.pin(b).unwrap();
+        v.transaction(|e| e.rename(r, "a", p, "b", false)).unwrap();
+        let disk = v.view().unwrap();
+        assert_eq!(disk.lookup(p, "b"), Ok(a));
+        assert_eq!(disk.getattr(b).unwrap().nlink, 0);
+        assert!(disk.readdir(b).unwrap().is_empty());
+        let copy = disk.device().clone();
+        assert!(
+            v.transaction(|e| e.create(b, "orphan-child", 0o600))
+                .is_err()
+        );
+        v.close(b).unwrap();
+        for d in [copy, v.unmount().unwrap()] {
+            let reopened = RootVolume::mount(d).unwrap();
+            let fs = reopened.view().unwrap();
+            assert_eq!(fs.statfs().ifree, free + 1);
+            assert_eq!(fs.lookup(p, "b"), Ok(a));
+            fs.fsck_invariants().unwrap();
+        }
+    }
+}

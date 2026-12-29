@@ -307,9 +307,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     }
                     self.validate_inode(ino, true)?;
                     let di = self.read_inode(ino)?;
-                    if di.nlink != 0 || di.ftype() != FileType::Regular {
-                        return Err(XfsError::UnsupportedVersion);
-                    }
+                    self.check_orphan(&di)?;
                     let mut raw = [0; 512];
                     self.dev
                         .read_bytes(self.ino_to_byte_offset(ino)?, &mut raw)?;
@@ -347,7 +345,14 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         Ok(orphans)
     }
     fn check_user_inode(&self, ino: u64) -> Result<()> {
-        self.validate_inode(ino, self.pinned(ino))
+        self.validate_inode(ino, self.pinned(ino))?;
+        if self.pinned(ino) {
+            let di = self.read_inode(ino)?;
+            if di.ftype() == FileType::Directory && di.nlink == 0 {
+                return Err(XfsError::NotFound);
+            }
+        }
+        Ok(())
     }
     pub(super) fn validate_inode(&self, ino: u64, orphan: bool) -> Result<()> {
         if [64, 72, 160, 168, 232]
@@ -471,11 +476,14 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
 }
 
 impl<D: XfsBlockDevice> RootVolume<D> {
-    /// Hold a regular inode for one open description, even after unlink.
+    /// Hold a regular file or directory for one open description, even after unlink.
     pub fn pin(&mut self, ino: u64) -> Result<()> {
         let fs = self.view()?;
         fs.check_user_inode(ino)?;
-        if fs.getattr(ino)?.ftype != FileType::Regular {
+        if !matches!(
+            fs.getattr(ino)?.ftype,
+            FileType::Regular | FileType::Directory
+        ) {
             return Err(XfsError::InvalidFileType);
         }
         let count = self.pins.entry(ino).or_default();
@@ -501,15 +509,25 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     }
 }
 impl<D: XfsBlockDevice> DiskXfs<D> {
-    fn reap(&mut self, ino: u64) -> Result<()> {
-        let di = self.read_inode(ino)?;
-        if di.nlink != 0 || di.ftype() != FileType::Regular {
+    fn check_orphan(&self, di: &RawDinode) -> Result<()> {
+        if di.nlink != 0 {
             return Err(XfsError::InvalidGeometry);
         }
-        for e in self.load_data_extents(&di)? {
-            self.free_blocks_fsbno(e.start_block, u64::from(e.block_count))?;
+        match di.ftype() {
+            FileType::Regular => Ok(()),
+            FileType::Directory
+                if di.ino != self.sb.rootino && self.read_dir_entries(di)?.1.is_empty() =>
+            {
+                Ok(())
+            }
+            _ => Err(XfsError::UnsupportedVersion),
         }
-        self.free_inode(ino)?;
+    }
+
+    fn reap(&mut self, ino: u64) -> Result<()> {
+        let di = self.read_inode(ino)?;
+        self.check_orphan(&di)?;
+        self.release_unlinked(&di)?;
         self.log_txn(ino, b"close")
     }
     pub(super) fn pinned(&self, ino: u64) -> bool {
@@ -627,8 +645,9 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         })
     }
 
-    /// Repair primary summary counters and bad secondary superblock CRCs on
-    /// an offline copy. Requires a valid primary, clean log and valid AG trees.
+    /// On an offline copy, repair summary counters, secondary superblock CRCs,
+    /// and damaged single-leaf cntbt/finobt indexes. Requires a clean log,
+    /// valid primary, bnobt and inobt. Full verification precedes submission.
     pub fn repair_counters(dev: D) -> Result<D> {
         let mut fs = DiskXfs::mount(dev)?;
         fs.sb.icount = fs.ags.iter().map(|a| u64::from(a.icount)).sum();
@@ -662,6 +681,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                 fs.dev.write_bytes(address, &fs.sb_raw)?;
             }
         }
+        fs.stage_index_repairs()?;
         if !fs.check_profile()?.is_empty() {
             return Err(XfsError::UnsupportedVersion);
         }
@@ -973,6 +993,75 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             || reload(ag.cntroot, XFS_ABTC_CRC_MAGIC)? != to_cntbt_order(&recs)
         {
             return Err(XfsError::ConservationViolation);
+        }
+        Ok(())
+    }
+}
+
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    // Rebuild only redundant leaf roots. The original owner, UUID, block
+    // address, level and sibling pointers have to identify the target. An
+    // intact checksum with contradictory contents needs manual arbitration.
+    fn stage_index_repairs(&mut self) -> Result<()> {
+        for ag in &self.ags {
+            let base = u64::from(ag.seqno) * u64::from(self.sb.agblocks) * 4096;
+            for (root, height, magic) in [
+                (ag.cntroot, ag.cntlevel, XFS_ABTC_CRC_MAGIC),
+                (ag.finobt_root, ag.finobt_level, XFS_FIBT_CRC_MAGIC),
+            ] {
+                if height != 1 || (magic == XFS_FIBT_CRC_MAGIC && !self.has_finobt) {
+                    continue;
+                }
+                if root == 0 || root >= ag.length {
+                    return Err(XfsError::InvalidGeometry);
+                }
+                let offset = base + u64::from(root) * 4096;
+                let mut raw = [0; 4096];
+                self.dev.read_bytes(offset, &mut raw)?;
+                let expected = if magic == XFS_ABTC_CRC_MAGIC {
+                    let free = to_cntbt_order(&free_tree_to_recs(&ag.free_tree)?);
+                    encode_alloc_btree_leaf(
+                        4096,
+                        magic,
+                        offset / 512,
+                        0,
+                        self.meta_uuid,
+                        ag.seqno,
+                        &free,
+                    )?
+                } else {
+                    let free: Vec<_> = ag
+                        .inobt_recs
+                        .iter()
+                        .copied()
+                        .filter(|r| r.freecount > 0)
+                        .collect();
+                    encode_inobt_leaf(
+                        4096,
+                        magic,
+                        offset / 512,
+                        0,
+                        self.meta_uuid,
+                        ag.seqno,
+                        &free,
+                    )?
+                };
+                if raw[..6] != expected[..6]
+                    || raw[8..24] != expected[8..24]
+                    || raw[32..52] != expected[32..52]
+                {
+                    return Err(XfsError::InvalidGeometry);
+                }
+                if xfs_check_crc(&raw, crate::btree::XFS_BTREE_SBLOCK_CRC_OFFSET) {
+                    let width = if magic == XFS_ABTC_CRC_MAGIC { 8 } else { 16 };
+                    let end = 56 + usize::from(read_be_u16(&expected, 6)) * width;
+                    if raw[6..8] != expected[6..8] || raw[56..end] != expected[56..end] {
+                        return Err(XfsError::ConservationViolation);
+                    }
+                } else {
+                    self.dev.write_bytes(offset, &expected)?;
+                }
+            }
         }
         Ok(())
     }

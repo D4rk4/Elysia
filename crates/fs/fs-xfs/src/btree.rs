@@ -207,6 +207,55 @@ impl ShortBtreeHeader {
     }
 }
 
+fn short_leaf<const WIDTH: usize>(
+    blocksize: usize,
+    magic: u32,
+    blkno: u64,
+    lsn: u64,
+    uuid: [u8; 16],
+    agno: u32,
+    count: usize,
+) -> Result<Vec<u8>, XfsError> {
+    let needed = XFS_BTREE_SBLOCK_CRC_LEN
+        .checked_add(count.checked_mul(WIDTH).ok_or(XfsError::Overflow)?)
+        .ok_or(XfsError::Overflow)?;
+    if needed > blocksize || count > u16::MAX as usize {
+        return Err(XfsError::NoSpace);
+    }
+    let mut buf = alloc::vec![0u8; blocksize];
+    let hdr = ShortBtreeHeader {
+        magic,
+        level: 0,
+        numrecs: count as u16,
+        leftsib: NULLAGBLOCK,
+        rightsib: NULLAGBLOCK,
+        blkno,
+        lsn,
+        uuid,
+        owner: agno,
+    };
+    hdr.write_into(&mut buf);
+    Ok(buf)
+}
+
+fn leaf_count(
+    buf: &[u8],
+    magic: u32,
+    agno: u32,
+    uuid: &[u8; 16],
+    width: usize,
+) -> Result<usize, XfsError> {
+    let hdr = ShortBtreeHeader::decode_and_verify(buf, magic, agno, uuid)?;
+    if hdr.level != 0 {
+        return Err(XfsError::InvalidGeometry);
+    }
+    let n = usize::from(hdr.numrecs);
+    if n > (buf.len() - XFS_BTREE_SBLOCK_CRC_LEN) / width {
+        return Err(XfsError::BufferTooShort);
+    }
+    Ok(n)
+}
+
 /// Encodes a leaf `bnobt` (`AB3B`) or `cntbt` (`AB3C`) block with CRC32C.
 ///
 /// # Errors
@@ -220,25 +269,7 @@ pub fn encode_alloc_btree_leaf(
     agno: u32,
     recs: &[AllocRec],
 ) -> Result<Vec<u8>, XfsError> {
-    let needed = XFS_BTREE_SBLOCK_CRC_LEN
-        .checked_add(recs.len().checked_mul(8).ok_or(XfsError::Overflow)?)
-        .ok_or(XfsError::Overflow)?;
-    if needed > blocksize || recs.len() > u16::MAX as usize {
-        return Err(XfsError::NoSpace);
-    }
-    let mut buf = alloc::vec![0u8; blocksize];
-    let hdr = ShortBtreeHeader {
-        magic,
-        level: 0,
-        numrecs: recs.len() as u16,
-        leftsib: NULLAGBLOCK,
-        rightsib: NULLAGBLOCK,
-        blkno,
-        lsn,
-        uuid,
-        owner: agno,
-    };
-    hdr.write_into(&mut buf);
+    let mut buf = short_leaf::<8>(blocksize, magic, blkno, lsn, uuid, agno, recs.len())?;
     for (i, rec) in recs.iter().enumerate() {
         let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 8;
         buf[off..off + 4].copy_from_slice(&rec.startblock.to_be_bytes());
@@ -260,18 +291,7 @@ pub fn decode_alloc_btree_leaf(
     expected_agno: u32,
     expected_uuid: &[u8; 16],
 ) -> Result<Vec<AllocRec>, XfsError> {
-    let hdr =
-        ShortBtreeHeader::decode_and_verify(buf, expected_magic, expected_agno, expected_uuid)?;
-    if hdr.level != 0 {
-        return Err(XfsError::InvalidGeometry);
-    }
-    let count = hdr.numrecs as usize;
-    let end = XFS_BTREE_SBLOCK_CRC_LEN
-        .checked_add(count.checked_mul(8).ok_or(XfsError::Overflow)?)
-        .ok_or(XfsError::Overflow)?;
-    if end > buf.len() {
-        return Err(XfsError::BufferTooShort);
-    }
+    let count = leaf_count(buf, expected_magic, expected_agno, expected_uuid, 8)?;
     let mut recs = Vec::with_capacity(count);
     for i in 0..count {
         let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 8;
@@ -296,25 +316,7 @@ pub fn encode_inobt_leaf(
     agno: u32,
     recs: &[InobtRec],
 ) -> Result<Vec<u8>, XfsError> {
-    let needed = XFS_BTREE_SBLOCK_CRC_LEN
-        .checked_add(recs.len().checked_mul(16).ok_or(XfsError::Overflow)?)
-        .ok_or(XfsError::Overflow)?;
-    if needed > blocksize || recs.len() > u16::MAX as usize {
-        return Err(XfsError::NoSpace);
-    }
-    let mut buf = alloc::vec![0u8; blocksize];
-    let hdr = ShortBtreeHeader {
-        magic,
-        level: 0,
-        numrecs: recs.len() as u16,
-        leftsib: NULLAGBLOCK,
-        rightsib: NULLAGBLOCK,
-        blkno,
-        lsn,
-        uuid,
-        owner: agno,
-    };
-    hdr.write_into(&mut buf);
+    let mut buf = short_leaf::<16>(blocksize, magic, blkno, lsn, uuid, agno, recs.len())?;
     for (i, rec) in recs.iter().enumerate() {
         let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 16;
         buf[off..off + 4].copy_from_slice(&rec.startino.to_be_bytes());
@@ -339,18 +341,7 @@ pub fn decode_inobt_leaf(
     expected_agno: u32,
     expected_uuid: &[u8; 16],
 ) -> Result<Vec<InobtRec>, XfsError> {
-    let hdr =
-        ShortBtreeHeader::decode_and_verify(buf, expected_magic, expected_agno, expected_uuid)?;
-    if hdr.level != 0 {
-        return Err(XfsError::InvalidGeometry);
-    }
-    let count = hdr.numrecs as usize;
-    let end = XFS_BTREE_SBLOCK_CRC_LEN
-        .checked_add(count.checked_mul(16).ok_or(XfsError::Overflow)?)
-        .ok_or(XfsError::Overflow)?;
-    if end > buf.len() {
-        return Err(XfsError::BufferTooShort);
-    }
+    let count = leaf_count(buf, expected_magic, expected_agno, expected_uuid, 16)?;
     let mut recs = Vec::with_capacity(count);
     for i in 0..count {
         let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 16;
@@ -619,6 +610,30 @@ pub(crate) fn walk_bmbt<D: crate::block_dev::XfsBlockDevice>(
     Ok((out, visited.into_iter().collect()))
 }
 
+fn short_children(
+    buf: &[u8],
+    magic: u32,
+    agno: u32,
+    uuid: &[u8; 16],
+    blocksize: usize,
+    key: usize,
+) -> Result<(u16, Vec<u32>), XfsError> {
+    if blocksize != buf.len() {
+        return Err(XfsError::InvalidGeometry);
+    }
+    let hdr = ShortBtreeHeader::decode_and_verify(buf, magic, agno, uuid)?;
+    let capacity = (blocksize - XFS_BTREE_SBLOCK_CRC_LEN) / (key + 4);
+    let count = usize::from(hdr.numrecs);
+    if hdr.level == 0 || count == 0 || count > capacity {
+        return Err(XfsError::InvalidGeometry);
+    }
+    let first = XFS_BTREE_SBLOCK_CRC_LEN + capacity * key;
+    let children = (0..count)
+        .map(|i| read_be_u32(buf, first + i * 4))
+        .collect();
+    Ok((hdr.level, children))
+}
+
 /// Decodes a `bnobt`/`cntbt` child pointer list from an internal (level > 0) short-form block.
 ///
 /// # Errors
@@ -630,26 +645,14 @@ pub fn decode_alloc_btree_ptrs(
     expected_uuid: &[u8; 16],
     blocksize: usize,
 ) -> Result<(u16, Vec<u32>), XfsError> {
-    let hdr =
-        ShortBtreeHeader::decode_and_verify(buf, expected_magic, expected_agno, expected_uuid)?;
-    if hdr.level == 0 {
-        return Err(XfsError::InvalidGeometry);
-    }
-    let usable = blocksize
-        .checked_sub(XFS_BTREE_SBLOCK_CRC_LEN)
-        .ok_or(XfsError::InvalidGeometry)?;
-    // Each key is 8 bytes and each ptr is 4 bytes (12 bytes per slot).
-    let maxrecs = usable / 12;
-    let numrecs = hdr.numrecs as usize;
-    if numrecs > maxrecs {
-        return Err(XfsError::InvalidGeometry);
-    }
-    let ptrs_off = XFS_BTREE_SBLOCK_CRC_LEN + maxrecs * 8;
-    let mut ptrs = Vec::with_capacity(numrecs);
-    for i in 0..numrecs {
-        ptrs.push(read_be_u32(buf, ptrs_off + i * 4));
-    }
-    Ok((hdr.level, ptrs))
+    short_children(
+        buf,
+        expected_magic,
+        expected_agno,
+        expected_uuid,
+        blocksize,
+        8,
+    )
 }
 
 /// Decodes an `inobt`/`finobt` child pointer list from an internal (level > 0) short-form block.
@@ -663,26 +666,14 @@ pub fn decode_inobt_ptrs(
     expected_uuid: &[u8; 16],
     blocksize: usize,
 ) -> Result<(u16, Vec<u32>), XfsError> {
-    let hdr =
-        ShortBtreeHeader::decode_and_verify(buf, expected_magic, expected_agno, expected_uuid)?;
-    if hdr.level == 0 {
-        return Err(XfsError::InvalidGeometry);
-    }
-    let usable = blocksize
-        .checked_sub(XFS_BTREE_SBLOCK_CRC_LEN)
-        .ok_or(XfsError::InvalidGeometry)?;
-    // Each key is 4 bytes and each ptr is 4 bytes (8 bytes per slot).
-    let maxrecs = usable / 8;
-    let numrecs = hdr.numrecs as usize;
-    if numrecs > maxrecs {
-        return Err(XfsError::InvalidGeometry);
-    }
-    let ptrs_off = XFS_BTREE_SBLOCK_CRC_LEN + maxrecs * 4;
-    let mut ptrs = Vec::with_capacity(numrecs);
-    for i in 0..numrecs {
-        ptrs.push(read_be_u32(buf, ptrs_off + i * 4));
-    }
-    Ok((hdr.level, ptrs))
+    short_children(
+        buf,
+        expected_magic,
+        expected_agno,
+        expected_uuid,
+        blocksize,
+        4,
+    )
 }
 
 /// Pure helper checking that `bnobt` records are strictly sorted and non-overlapping.

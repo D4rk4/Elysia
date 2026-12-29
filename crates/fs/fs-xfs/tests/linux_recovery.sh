@@ -247,6 +247,31 @@ mount_image "$oracle" rw
 unmount_image
 echo "PASS rootfs: Linux mounted a grown third AG"
 
+# Only corrupt redundant index payloads on our private disposable file.
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+mkfs.xfs -f -q "${geometry[@]}" -m crc=1,finobt=1,inobtcount=1,reflink=0,rmapbt=0 "$oracle"
+python3 - "$oracle" <<'PYTEST'
+import sys
+with open(sys.argv[1],"r+b") as f:
+    for pointer,magic in [(512+20,b"AB3C"),(1024+328,b"FIB3")]:
+        f.seek(pointer)
+        block = int.from_bytes(f.read(4),"big")*4096
+        f.seek(block)
+        assert f.read(6)==magic+b"\0\0"
+        f.seek(block+59)
+        value=f.read(1)[0]^1
+        f.seek(block+59)
+        f.write(bytes([value]))
+PYTEST
+cargo run --offline --release --quiet --example rootfs -- "$oracle" repair
+xfs_repair -n "$oracle"
+mount_image "$oracle" rw
+echo verified > "$mnt/repaired"
+unmount_image
+xfs_repair -n "$oracle"
+echo "PASS rootfs: Linux used rebuilt cntbt and finobt roots"
+
 for rmap in 0 1; do
     rm -f -- "$oracle"
     truncate -s 512M "$oracle"

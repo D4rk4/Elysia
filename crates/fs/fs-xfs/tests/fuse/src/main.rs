@@ -60,9 +60,27 @@ fn done(r: ReplyEmpty, x: X<()>) {
         Err(e) => r.error(errno(e)),
     }
 }
+fn xattr_name(n: &OsStr) -> X<&str> {
+    let s = name(n)?;
+    if !s.starts_with("user.") {
+        return Err(XfsError::UnsupportedVersion);
+    }
+    Ok(s)
+}
+fn xattr_data(r: ReplyXattr, size: u32, result: X<Vec<u8>>) {
+    match result {
+        Err(XfsError::NotFound) => r.error(libc::ENODATA),
+        Err(e) => r.error(errno(e)),
+        Ok(b) if size == 0 => r.size(b.len() as u32),
+        Ok(b) if b.len() > size as usize => r.error(libc::ERANGE),
+        Ok(b) => r.data(&b),
+    }
+}
 struct Mount {
     v: RootVolume<FileBlockDevice>,
     root: u64,
+    noatime: bool,
+    strict: bool,
 }
 impl Mount {
     fn ino(&self, i: u64) -> u64 {
@@ -108,6 +126,7 @@ impl Mount {
             e.setattr(i, None, Some(req.uid()), Some(req.gid()))?;
             let now = Some(stamp(SystemTime::now()));
             e.set_times(i, now, now, now)?;
+            e.set_times(p, None, now, now)?;
             Ok(i)
         })
     }
@@ -168,6 +187,12 @@ impl Filesystem for Mount {
             Err(e) => r.error(errno(e)),
         }
     }
+    fn opendir(&mut self, req: &Request<'_>, ino: u64, flags: i32, r: ReplyOpen) {
+        self.open(req, ino, flags, r)
+    }
+    fn releasedir(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, r: ReplyEmpty) {
+        done(r, self.v.close(fh))
+    }
     fn release(
         &mut self,
         _: &Request<'_>,
@@ -218,11 +243,24 @@ impl Filesystem for Mount {
         if off < 0 {
             return r.error(libc::EINVAL);
         }
-        match self
-            .v
-            .view()
-            .and_then(|v| v.read(self.ino(i), off as u64, len as usize))
-        {
+        let ino = self.ino(i);
+        let x = (|| {
+            let v = self.v.view()?;
+            let bytes = v.read(ino, off as u64, len as usize)?;
+            if !self.noatime && !bytes.is_empty() {
+                let a = v.getattr(ino)?;
+                let now = stamp(SystemTime::now());
+                if self.strict
+                    || a.atime_sec <= a.mtime_sec.max(a.ctime_sec)
+                    || now.0.saturating_sub(a.atime_sec) >= 86400
+                {
+                    self.v
+                        .transaction(|e| e.set_times(ino, Some(now), None, None))?;
+                }
+            }
+            Ok(bytes)
+        })();
+        match x {
             Ok(b) => r.data(&b),
             Err(e) => r.error(errno(e)),
         }
@@ -277,8 +315,17 @@ impl Filesystem for Mount {
         let (p, to) = (self.ino(p), self.ino(to));
         done(
             r,
-            self.v
-                .transaction(|e| e.rename(p, name(n)?, to, name(new)?, flags == 1)),
+            self.v.transaction(|e| {
+                let child = e.view().lookup(p, name(n)?)?;
+                e.rename(p, name(n)?, to, name(new)?, flags == 1)?;
+                let now = Some(stamp(SystemTime::now()));
+                e.set_times(child, None, None, now)?;
+                e.set_times(p, None, now, now)?;
+                if p != to {
+                    e.set_times(to, None, now, now)?;
+                }
+                Ok(())
+            }),
         )
     }
     fn symlink(&mut self, _: &Request<'_>, p: u64, n: &OsStr, target: &Path, r: ReplyEntry) {
@@ -300,13 +347,21 @@ impl Filesystem for Mount {
         }
     }
     fn readdir(&mut self, _: &Request<'_>, i: u64, _: u64, off: i64, mut r: ReplyDirectory) {
-        let entries = match self.v.view().and_then(|v| v.readdir(self.ino(i))) {
+        let (parent, entries) = match self
+            .v
+            .view()
+            .and_then(|v| v.readdir_with_parent(self.ino(i)))
+        {
             Ok(x) => x,
             Err(e) => return r.error(errno(e)),
         };
         for (n, (ino, k, s)) in [
             (i, FileType::Directory, "."),
-            (1, FileType::Directory, ".."),
+            (
+                self.node(parent.unwrap_or(self.root)),
+                FileType::Directory,
+                "..",
+            ),
         ]
         .into_iter()
         .chain(
@@ -322,6 +377,99 @@ impl Filesystem for Mount {
             }
         }
         r.ok()
+    }
+    fn getxattr(&mut self, _: &Request<'_>, i: u64, n: &OsStr, size: u32, r: ReplyXattr) {
+        xattr_data(
+            r,
+            size,
+            self.v
+                .view()
+                .and_then(|v| v.getxattr(self.ino(i), xattr_name(n)?)),
+        )
+    }
+    fn listxattr(&mut self, _: &Request<'_>, i: u64, size: u32, r: ReplyXattr) {
+        let result = self
+            .v
+            .view()
+            .and_then(|v| v.listxattr(self.ino(i)))
+            .map(|names| {
+                let mut out = Vec::new();
+                for s in names.into_iter().filter(|n| n.starts_with("user.")) {
+                    out.extend_from_slice(s.as_bytes());
+                    out.push(0);
+                }
+                out
+            });
+        xattr_data(r, size, result)
+    }
+    fn setxattr(
+        &mut self,
+        _: &Request<'_>,
+        i: u64,
+        n: &OsStr,
+        data: &[u8],
+        flags: i32,
+        pos: u32,
+        r: ReplyEmpty,
+    ) {
+        if pos != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
+            return r.error(libc::EINVAL);
+        }
+        let ino = self.ino(i);
+        let x = self.v.transaction(|e| {
+            let name = xattr_name(n)?;
+            if flags != 0 {
+                match (flags, e.view().getxattr(ino, name)) {
+                    (libc::XATTR_CREATE, Ok(_)) => return Err(XfsError::AlreadyExists),
+                    (libc::XATTR_CREATE, Err(XfsError::NotFound)) => (),
+                    (_, Err(err)) => return Err(err),
+                    _ => (),
+                }
+            }
+            e.setxattr(ino, name, data)
+        });
+        if x == Err(XfsError::NotFound) {
+            r.error(libc::ENODATA)
+        } else {
+            done(r, x)
+        }
+    }
+    fn removexattr(&mut self, _: &Request<'_>, i: u64, n: &OsStr, r: ReplyEmpty) {
+        let ino = self.ino(i);
+        let x = self.v.transaction(|e| e.removexattr(ino, xattr_name(n)?));
+        if x == Err(XfsError::NotFound) {
+            r.error(libc::ENODATA)
+        } else {
+            done(r, x)
+        }
+    }
+    fn fallocate(
+        &mut self,
+        _: &Request<'_>,
+        i: u64,
+        _: u64,
+        off: i64,
+        len: i64,
+        mode: i32,
+        r: ReplyEmpty,
+    ) {
+        if off < 0 || len <= 0 || off.checked_add(len).is_none() {
+            return r.error(libc::EINVAL);
+        }
+        let ino = self.ino(i);
+        let keep = libc::FALLOC_FL_KEEP_SIZE;
+        let punch = libc::FALLOC_FL_PUNCH_HOLE | keep;
+        let (off, len) = (off as u64, len as u64);
+        let x = self.v.transaction(|e| {
+            if mode == punch {
+                e.punch_hole(ino, off, len).map(|_| ())
+            } else if mode == 0 || mode == keep {
+                e.fallocate(ino, off, len, mode == keep)
+            } else {
+                Err(XfsError::UnsupportedVersion)
+            }
+        });
+        done(r, x)
     }
     fn fsync(&mut self, _: &Request<'_>, i: u64, _: u64, _: bool, r: ReplyEmpty) {
         done(r, self.v.fsync(self.ino(i)))
@@ -349,17 +497,25 @@ fn main() {
     assert!(path.symlink_metadata().unwrap().is_file());
     let v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).unwrap();
     let root = v.view().unwrap().superblock().rootino;
-    fuser::mount2(
-        Mount { v, root },
-        &args[1],
-        &[
-            MountOption::FSName(args[2].to_string_lossy().into_owned()),
-            MountOption::Subtype("elysia".into()),
-            MountOption::DefaultPermissions,
-            MountOption::AllowOther,
-            MountOption::NoSuid,
-            MountOption::NoDev,
-        ],
-    )
-    .unwrap();
+    let opts = std::env::var("ELYSIA_MOUNT_OPTS").unwrap_or_default();
+    let has = |value: &str| opts.split([',', ' ']).any(|o| o == value);
+    let read_only = has("ro");
+    let mut flags = vec![
+        MountOption::FSName(args[2].to_string_lossy().into_owned()),
+        MountOption::Subtype("elysia".into()),
+        MountOption::DefaultPermissions,
+        MountOption::AllowOther,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+    ];
+    if read_only {
+        flags.push(MountOption::RO);
+    }
+    let mount = Mount {
+        v,
+        root,
+        noatime: read_only || has("noatime"),
+        strict: has("strictatime"),
+    };
+    fuser::mount2(mount, &args[1], &flags).unwrap();
 }

@@ -9,6 +9,7 @@ mod owners;
 mod quota;
 mod realtime;
 pub use quota::{Quota, UserQuota};
+mod queue;
 mod root;
 use crate::XfsError;
 use crate::ag::{XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC};
@@ -37,6 +38,9 @@ use crate::xlog::XlogRing;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+pub use queue::WriteBatch;
+#[cfg(feature = "std")]
+pub use queue::{Receipt, WriteQueue, WriteSender};
 pub use root::{Edit, RootVolume};
 
 /// Null AG inode pointer (`NULLAGINO`).
@@ -1171,11 +1175,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     /// # Errors
     /// Returns [`XfsError::NotFound`] or [`XfsError::InvalidFileType`].
     pub fn lookup(&self, parent_ino: u64, name: &str) -> Result<u64, XfsError> {
-        let parent = self.read_inode(parent_ino)?;
-        if parent.ftype() != FileType::Directory {
-            return Err(XfsError::InvalidFileType);
-        }
-        let (_gp, entries) = self.read_dir_entries(&parent)?;
+        let (_, entries) = self.readdir_with_parent(parent_ino)?;
         entries
             .into_iter()
             .find(|e| e.name == name)
@@ -1188,12 +1188,17 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     /// # Errors
     /// Returns [`XfsError`] if `parent_ino` is not a directory or fails verification.
     pub fn readdir(&self, parent_ino: u64) -> Result<Vec<DirEntry>, XfsError> {
-        let parent = self.read_inode(parent_ino)?;
-        if parent.ftype() != FileType::Directory {
+        Ok(self.readdir_with_parent(parent_ino)?.1)
+    }
+
+    /// Return the directory's recorded parent and entries in a single read.
+    /// The parent can be absent on layouts without a decoded dot-dot record.
+    pub fn readdir_with_parent(&self, ino: u64) -> Result<(Option<u64>, Vec<DirEntry>), XfsError> {
+        let dir = self.read_inode(ino)?;
+        if dir.ftype() != FileType::Directory {
             return Err(XfsError::InvalidFileType);
         }
-        let (_gp, entries) = self.read_dir_entries(&parent)?;
-        Ok(entries)
+        self.read_dir_entries(&dir)
     }
 
     /// Writes `payload` to regular file `ino` starting at `offset`.
@@ -1495,35 +1500,52 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             .ok_or(XfsError::NotFound)?;
         let target_ino = entries[idx].ino;
         let target_ftype = entries[idx].ftype;
-        let mut target = self.read_inode(target_ino)?;
-
-        if target_ftype == FileType::Directory {
-            let (_tgp, child_entries) = self.read_dir_entries(&target)?;
-            if !child_entries.is_empty() {
-                return Err(XfsError::NotEmpty);
-            }
-            parent.nlink = parent.nlink.saturating_sub(1);
-        }
+        self.remove_link(&mut parent, target_ino, target_ftype)?;
         entries.remove(idx);
         self.write_dir_entries(&mut parent, gp.unwrap_or(parent_ino), &entries)?;
         self.write_inode(&parent)?;
 
-        target.nlink = target.nlink.saturating_sub(1);
-        if (target.nlink == 0 && !self.pinned(target_ino)) || target_ftype == FileType::Directory {
-            if target_ftype == FileType::Regular
-                || (target_ftype == FileType::Directory && target.format != 1)
-            {
-                let exts = self.load_data_extents(&target)?;
-                for ext in exts {
-                    self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
-                }
-            }
-            self.free_inode(target_ino)?;
-        } else {
-            self.write_inode(&target)?;
-        }
         self.log_txn(target_ino, b"unlink")?;
         Ok(())
+    }
+
+    // rmdir and rename-over-directory drop both the parent's entry and
+    // the child's self link. Open descriptions retain an AGI orphan.
+    fn remove_link(
+        &mut self,
+        parent: &mut RawDinode,
+        ino: u64,
+        kind: FileType,
+    ) -> Result<(), XfsError> {
+        let mut di = self.read_inode(ino)?;
+        if di.ftype() != kind {
+            return Err(XfsError::InvalidFileType);
+        }
+        if kind == FileType::Directory {
+            if !self.read_dir_entries(&di)?.1.is_empty() {
+                return Err(XfsError::NotEmpty);
+            }
+            parent.nlink = parent
+                .nlink
+                .checked_sub(1)
+                .ok_or(XfsError::InvalidGeometry)?;
+            di.nlink = 0;
+        } else {
+            di.nlink = di.nlink.checked_sub(1).ok_or(XfsError::InvalidGeometry)?;
+        }
+        if di.nlink != 0 || self.pinned(ino) {
+            return self.write_inode(&di);
+        }
+        self.release_unlinked(&di)
+    }
+
+    fn release_unlinked(&mut self, di: &RawDinode) -> Result<(), XfsError> {
+        if di.format != 1 {
+            for ext in self.load_data_extents(di)? {
+                self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
+            }
+        }
+        self.free_inode(di.ino)
     }
 
     /// Renames `old_name` in `old_parent_ino` to `new_name` in `new_parent_ino`.
@@ -1574,29 +1596,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 {
                     return Err(XfsError::InvalidFileType);
                 }
-                let mut victim_di = self.read_inode(victim_meta.ino)?;
-                let victim_ftype = victim_meta.ftype;
-                let victim_ino = victim_meta.ino;
-                if victim_ftype == FileType::Directory {
-                    let (_, ve) = self.read_dir_entries(&victim_di)?;
-                    if !ve.is_empty() {
-                        return Err(XfsError::NotEmpty);
-                    }
-                    old_parent.nlink = old_parent.nlink.saturating_sub(1);
-                }
-                if (victim_di.nlink > 1 || self.pinned(victim_ino))
-                    && victim_ftype != FileType::Directory
-                {
-                    victim_di.nlink -= 1;
-                    self.write_inode(&victim_di)?;
-                } else {
-                    if victim_di.format != 1 {
-                        for ext in self.load_data_extents(&victim_di)? {
-                            self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
-                        }
-                    }
-                    self.free_inode(victim_ino)?;
-                }
+                self.remove_link(&mut old_parent, victim_meta.ino, victim_meta.ftype)?;
                 let dst_remove_idx = old_entries
                     .iter()
                     .position(|e| e.name == new_name)
@@ -1664,29 +1664,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 {
                     return Err(XfsError::InvalidFileType);
                 }
-                let mut victim_di = self.read_inode(victim_meta.ino)?;
-                let victim_ftype = victim_meta.ftype;
-                let victim_ino = victim_meta.ino;
-                if victim_ftype == FileType::Directory {
-                    let (_, ve) = self.read_dir_entries(&victim_di)?;
-                    if !ve.is_empty() {
-                        return Err(XfsError::NotEmpty);
-                    }
-                    new_parent.nlink = new_parent.nlink.saturating_sub(1);
-                }
-                if (victim_di.nlink > 1 || self.pinned(victim_ino))
-                    && victim_ftype != FileType::Directory
-                {
-                    victim_di.nlink -= 1;
-                    self.write_inode(&victim_di)?;
-                } else {
-                    if victim_di.format != 1 {
-                        for ext in self.load_data_extents(&victim_di)? {
-                            self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
-                        }
-                    }
-                    self.free_inode(victim_ino)?;
-                }
+                self.remove_link(&mut new_parent, victim_meta.ino, victim_meta.ftype)?;
                 new_entries.remove(dst_idx);
             }
             old_entries.remove(src_idx);

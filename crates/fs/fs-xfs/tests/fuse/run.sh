@@ -39,7 +39,7 @@ case "$1" in
     *) exit 2 ;;
 esac
 [[ "$2" == "$root/$which" ]]
-ELYSIA_XFS_LINUX_TEST=1 "$root/adapter" "$root/$which.img" "$2" "$1" </dev/null >>"$root/$which.log" 2>&1 &
+ELYSIA_MOUNT_OPTS="${*:3}" ELYSIA_XFS_LINUX_TEST=1 "$root/adapter" "$root/$which.img" "$2" "$1" </dev/null >>"$root/$which.log" 2>&1 &
 pid=$!
 for i in {1..100}; do
     if mountpoint -q "$2"; then exit 0; fi
@@ -53,16 +53,30 @@ sudo install -m 755 helper "$helper"
 sudo mount -t fuse.elysia elysia-test "$root/test"
 findmnt --mountpoint "$root/test"
 sudo sh -ec 'cd "$1"; mkdir x; echo ready > x/y; mv x/y marker; rmdir x; sync' _ "$root/test"
+sudo python3 - "$root/test/marker" <<'PYTEST'
+import os,sys
+file = sys.argv[1]
+os.setxattr(file, "user.check", b"v1", os.XATTR_CREATE)
+os.setxattr(file, "user.check", b"v2", os.XATTR_REPLACE)
+assert "user.check" in os.listxattr(file)
+assert os.getxattr(file, "user.check") == b"v2"
+PYTEST
 sudo umount "$root/test"
 xfs_repair -n test.img
 sudo mount -t fuse.elysia elysia-test "$root/test"
 [[ $(sudo cat "$root/test/marker") == ready ]]
+sudo python3 - "$root/test/marker" <<'PYTEST'
+import os,sys
+assert os.getxattr(sys.argv[1], "user.check") == b"v2"
+os.removexattr(sys.argv[1], "user.check")
+PYTEST
 sudo rm "$root/test/marker"
 sudo umount "$root/test"
 echo 'PASS Rust FUSE mount, write, rename, repair check and remount'
-git clone --depth 1 -b v2025.12.09 https://kernel.googlesource.com/pub/scm/fs/xfs/xfstests-dev suite ||
-  git clone --depth 1 -b v2025.12.09 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git suite
+timeout 90 git clone --depth 1 -b v2025.12.09 https://kernel.googlesource.com/pub/scm/fs/xfs/xfstests-dev suite ||
+  timeout 90 git clone --depth 1 -b v2025.12.09 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git suite
 cd suite
+[[ $(git rev-parse HEAD) == df16c93a89d3a2f47cacf75c52c3d46a4fb06b93 ]]
 make -j2 > "$root/build.log" 2>&1 || { tail -60 "$root/build.log"; exit 1; }
 for u in fsgqa fsgqa2 123456-fsgqa; do
     id "$u" &>/dev/null || sudo useradd -M "$u"
@@ -74,13 +88,31 @@ export SCRATCH_DEV=elysia-scratch
 export SCRATCH_MNT=$root/scratch
 export FSTYP=fuse
 export FUSE_SUBTYP=.elysia
-export TEST_FS_MOUNT_OPTS="-oallow_other,default_permissions"
-export MOUNT_OPTIONS="-oallow_other,default_permissions"
+# The helper supplies allow_other and default_permissions itself.
+export FUSE_MOUNT_OPTIONS=""
 export RESULT_BASE=$RUNNER_TEMP/fstests-results
 CFG
+# Run short regressions before the full auto group. Preserve failures and
+# stop the job if the adapter cannot pass the entry cases.
+sudo mount -t fuse.elysia elysia-test "$root/test"
 set +e
-sudo timeout --kill-after=15s 900 ./check -fuse -g auto
+sudo timeout --kill-after=15s 180 ./check -fuse generic/001 generic/002 generic/003 generic/005 generic/035
+smoke=$?
+if ((smoke==0)); then
+    sudo timeout --kill-after=15s 900 ./check -fuse -g auto
+else
+    echo "xfstests initial failures $smoke"
+    sudo find "$RUNNER_TEMP/fstests-results" -type f -name '*.out.bad' -exec head -20 {} \;
+    (exit "$smoke")
+fi
 status=$?
+echo "xfstests exit $status"
+for log in "$root/test.log" "$root/scratch.log"; do
+    if [[ -f $log ]]; then tail -20 "$log"; fi
+done
+if [[ -d $RUNNER_TEMP/fstests-results ]]; then
+    sudo find "$RUNNER_TEMP/fstests-results" -type f -name '*.out.bad' -print | head -40
+fi
 set -e
 cleanup
 trap - EXIT
