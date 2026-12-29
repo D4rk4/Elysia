@@ -1,0 +1,12 @@
+[package]
+name = "elysia-xfs-test-mount"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+elysia-fs-xfs = { path = "../.." }
+libc = "0.2"
+fuser = { version = "=0.16.0", default-features = false, features = ["abi-7-31"] }

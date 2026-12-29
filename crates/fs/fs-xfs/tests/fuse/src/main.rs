@@ -1,0 +1,365 @@
+//! Linux-only disposable xfstests adapter. Never accept device nodes.
+#![forbid(unsafe_code)]
+use fs_xfs::{XfsError, block_dev::FileBlockDevice, dir::FileType as Kind, disk_fs::RootVolume};
+use fuser::*;
+use std::{
+    ffi::OsStr,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+type X<T> = Result<T, XfsError>;
+const TTL: Duration = Duration::ZERO;
+fn errno(e: XfsError) -> i32 {
+    match e {
+        XfsError::NotFound => libc::ENOENT,
+        XfsError::AlreadyExists => libc::EEXIST,
+        XfsError::NotEmpty => libc::ENOTEMPTY,
+        XfsError::NoSpace => libc::ENOSPC,
+        XfsError::InvalidName => libc::EINVAL,
+        XfsError::InvalidFileType => libc::ENOTDIR,
+        XfsError::UnsupportedVersion => libc::EOPNOTSUPP,
+        XfsError::Overflow => libc::EFBIG,
+        _ => libc::EIO,
+    }
+}
+fn kind(k: Kind) -> FileType {
+    match k {
+        Kind::Regular => FileType::RegularFile,
+        Kind::Directory => FileType::Directory,
+        Kind::Symlink => FileType::Symlink,
+        Kind::Block => FileType::BlockDevice,
+        Kind::Character => FileType::CharDevice,
+        Kind::Fifo => FileType::NamedPipe,
+        Kind::Socket => FileType::Socket,
+    }
+}
+fn name(s: &OsStr) -> X<&str> {
+    s.to_str().ok_or(XfsError::InvalidName)
+}
+fn seconds(n: i64) -> SystemTime {
+    let t = Duration::from_secs(n.unsigned_abs());
+    if n < 0 {
+        UNIX_EPOCH - t
+    } else {
+        UNIX_EPOCH + t
+    }
+}
+fn stamp(t: SystemTime) -> (i64, u32) {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    (d.as_secs() as i64, d.subsec_nanos())
+}
+fn when(t: TimeOrNow) -> (i64, u32) {
+    stamp(match t {
+        TimeOrNow::SpecificTime(t) => t,
+        TimeOrNow::Now => SystemTime::now(),
+    })
+}
+fn done(r: ReplyEmpty, x: X<()>) {
+    match x {
+        Ok(()) => r.ok(),
+        Err(e) => r.error(errno(e)),
+    }
+}
+struct Mount {
+    v: RootVolume<FileBlockDevice>,
+    root: u64,
+}
+impl Mount {
+    fn ino(&self, i: u64) -> u64 {
+        if i == 1 { self.root } else { i }
+    }
+    fn node(&self, i: u64) -> u64 {
+        if i == self.root { 1 } else { i }
+    }
+    fn attr(&self, i: u64) -> X<FileAttr> {
+        let a = self.v.view()?.getattr(i)?;
+        Ok(FileAttr {
+            ino: self.node(i),
+            size: a.size,
+            blocks: a.nblocks * 8,
+            atime: seconds(a.atime_sec),
+            mtime: seconds(a.mtime_sec),
+            ctime: seconds(a.ctime_sec),
+            crtime: UNIX_EPOCH,
+            kind: kind(a.ftype),
+            perm: a.mode & 0o7777,
+            nlink: a.nlink,
+            uid: a.uid,
+            gid: a.gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        })
+    }
+    fn entry(&self, reply: ReplyEntry, result: X<u64>) {
+        match result.and_then(|i| self.attr(i)) {
+            Ok(a) => reply.entry(&TTL, &a, 0),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+    fn new_inode(&mut self, req: &Request<'_>, p: u64, n: &OsStr, mode: u32, dir: bool) -> X<u64> {
+        let p = self.ino(p);
+        self.v.transaction(|e| {
+            let i = if dir {
+                e.mkdir(p, name(n)?, mode as u16)?
+            } else {
+                e.create(p, name(n)?, mode as u16)?
+            };
+            e.setattr(i, None, Some(req.uid()), Some(req.gid()))?;
+            let now = Some(stamp(SystemTime::now()));
+            e.set_times(i, now, now, now)?;
+            Ok(i)
+        })
+    }
+}
+impl Filesystem for Mount {
+    fn lookup(&mut self, _: &Request<'_>, p: u64, n: &OsStr, r: ReplyEntry) {
+        self.entry(
+            r,
+            self.v.view().and_then(|v| v.lookup(self.ino(p), name(n)?)),
+        )
+    }
+    fn getattr(&mut self, _: &Request<'_>, i: u64, _: Option<u64>, r: ReplyAttr) {
+        match self.attr(self.ino(i)) {
+            Ok(a) => r.attr(&TTL, &a),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn setattr(
+        &mut self,
+        _: &Request<'_>,
+        i: u64,
+        m: Option<u32>,
+        u: Option<u32>,
+        g: Option<u32>,
+        size: Option<u64>,
+        a: Option<TimeOrNow>,
+        t: Option<TimeOrNow>,
+        c: Option<SystemTime>,
+        _: Option<u64>,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+        _: Option<u32>,
+        r: ReplyAttr,
+    ) {
+        let i = self.ino(i);
+        let x = self.v.transaction(|e| {
+            if let Some(size) = size {
+                e.truncate(i, size)?;
+            }
+            e.setattr(i, m.map(|m| m as u16), u, g)?;
+            e.set_times(
+                i,
+                a.map(when),
+                t.map(when),
+                Some(stamp(c.unwrap_or_else(SystemTime::now))),
+            )
+        });
+        match x.and_then(|_| self.attr(i)) {
+            Ok(a) => r.attr(&TTL, &a),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn open(&mut self, _: &Request<'_>, i: u64, _: i32, r: ReplyOpen) {
+        let i = self.ino(i);
+        match self.v.pin(i) {
+            Ok(()) => r.opened(i, 0),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn release(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        _: i32,
+        _: Option<u64>,
+        _: bool,
+        r: ReplyEmpty,
+    ) {
+        done(r, self.v.close(fh))
+    }
+    fn create(
+        &mut self,
+        q: &Request<'_>,
+        p: u64,
+        n: &OsStr,
+        m: u32,
+        mask: u32,
+        _: i32,
+        r: ReplyCreate,
+    ) {
+        let x = self.new_inode(q, p, n, m & !mask, false).and_then(|i| {
+            let a = self.attr(i)?;
+            self.v.pin(i)?;
+            Ok(a)
+        });
+        match x {
+            Ok(a) => r.created(&TTL, &a, 0, a.ino, 0),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn mkdir(&mut self, q: &Request<'_>, p: u64, n: &OsStr, m: u32, mask: u32, r: ReplyEntry) {
+        let x = self.new_inode(q, p, n, m & !mask, true);
+        self.entry(r, x)
+    }
+    fn read(
+        &mut self,
+        _: &Request<'_>,
+        i: u64,
+        _: u64,
+        off: i64,
+        len: u32,
+        _: i32,
+        _: Option<u64>,
+        r: ReplyData,
+    ) {
+        if off < 0 {
+            return r.error(libc::EINVAL);
+        }
+        match self
+            .v
+            .view()
+            .and_then(|v| v.read(self.ino(i), off as u64, len as usize))
+        {
+            Ok(b) => r.data(&b),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn write(
+        &mut self,
+        _: &Request<'_>,
+        i: u64,
+        _: u64,
+        off: i64,
+        data: &[u8],
+        _: u32,
+        _: i32,
+        _: Option<u64>,
+        r: ReplyWrite,
+    ) {
+        let i = self.ino(i);
+        if off < 0 {
+            return r.error(libc::EINVAL);
+        }
+        let x = self.v.transaction(|e| {
+            let n = e.write(i, off as u64, data)?;
+            let t = Some(stamp(SystemTime::now()));
+            e.set_times(i, None, t, t)?;
+            Ok(n)
+        });
+        match x {
+            Ok(n) => r.written(n as u32),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn unlink(&mut self, _: &Request<'_>, p: u64, n: &OsStr, r: ReplyEmpty) {
+        let p = self.ino(p);
+        done(r, self.v.transaction(|e| e.unlink(p, name(n)?)))
+    }
+    fn rmdir(&mut self, q: &Request<'_>, p: u64, n: &OsStr, r: ReplyEmpty) {
+        self.unlink(q, p, n, r)
+    }
+    fn rename(
+        &mut self,
+        _: &Request<'_>,
+        p: u64,
+        n: &OsStr,
+        to: u64,
+        new: &OsStr,
+        flags: u32,
+        r: ReplyEmpty,
+    ) {
+        if flags > 1 {
+            return r.error(libc::EOPNOTSUPP);
+        }
+        let (p, to) = (self.ino(p), self.ino(to));
+        done(
+            r,
+            self.v
+                .transaction(|e| e.rename(p, name(n)?, to, name(new)?, flags == 1)),
+        )
+    }
+    fn symlink(&mut self, _: &Request<'_>, p: u64, n: &OsStr, target: &Path, r: ReplyEntry) {
+        let p = self.ino(p);
+        let x = self
+            .v
+            .transaction(|e| e.symlink(p, name(n)?, name(target.as_os_str())?));
+        self.entry(r, x)
+    }
+    fn link(&mut self, _: &Request<'_>, i: u64, p: u64, n: &OsStr, r: ReplyEntry) {
+        let (i, p) = (self.ino(i), self.ino(p));
+        let x = self.v.transaction(|e| e.link(i, p, name(n)?));
+        self.entry(r, x.map(|_| i))
+    }
+    fn readlink(&mut self, _: &Request<'_>, i: u64, r: ReplyData) {
+        match self.v.view().and_then(|v| v.readlink(self.ino(i))) {
+            Ok(s) => r.data(s.as_bytes()),
+            Err(e) => r.error(errno(e)),
+        }
+    }
+    fn readdir(&mut self, _: &Request<'_>, i: u64, _: u64, off: i64, mut r: ReplyDirectory) {
+        let entries = match self.v.view().and_then(|v| v.readdir(self.ino(i))) {
+            Ok(x) => x,
+            Err(e) => return r.error(errno(e)),
+        };
+        for (n, (ino, k, s)) in [
+            (i, FileType::Directory, "."),
+            (1, FileType::Directory, ".."),
+        ]
+        .into_iter()
+        .chain(
+            entries
+                .iter()
+                .map(|e| (self.node(e.ino), kind(e.ftype), e.name.as_str())),
+        )
+        .enumerate()
+        .skip(off as usize)
+        {
+            if r.add(ino, (n + 1) as i64, k, s) {
+                break;
+            }
+        }
+        r.ok()
+    }
+    fn fsync(&mut self, _: &Request<'_>, i: u64, _: u64, _: bool, r: ReplyEmpty) {
+        done(r, self.v.fsync(self.ino(i)))
+    }
+    fn fsyncdir(&mut self, _: &Request<'_>, _: u64, _: u64, _: bool, r: ReplyEmpty) {
+        done(r, self.v.sync())
+    }
+    fn statfs(&mut self, _: &Request<'_>, _: u64, r: ReplyStatfs) {
+        match self.v.view() {
+            Ok(v) => {
+                let s = v.statfs();
+                r.statfs(
+                    s.dblocks, s.fdblocks, s.fdblocks, s.icount, s.ifree, 4096, 255, 4096,
+                )
+            }
+            Err(e) => r.error(errno(e)),
+        }
+    }
+}
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    assert_eq!(std::env::var("ELYSIA_XFS_LINUX_TEST").as_deref(), Ok("1"));
+    assert_eq!(args.len(), 3);
+    let path = Path::new(&args[0]);
+    assert!(path.symlink_metadata().unwrap().is_file());
+    let v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    fuser::mount2(
+        Mount { v, root },
+        &args[1],
+        &[
+            MountOption::FSName(args[2].to_string_lossy().into_owned()),
+            MountOption::Subtype("elysia".into()),
+            MountOption::DefaultPermissions,
+            MountOption::AllowOther,
+            MountOption::NoSuid,
+            MountOption::NoDev,
+        ],
+    )
+    .unwrap();
+}

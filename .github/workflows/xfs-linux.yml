@@ -33,3 +33,17 @@ jobs:
           rustup target add x86_64-unknown-uefi
           cargo build --offline --no-default-features --target x86_64-unknown-uefi
           sudo env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELYSIA_XFS_LINUX_TEST=1 bash tests/linux_recovery.sh
+  fstests:
+    if: github.repository == 'D4rk4/Elysia'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/fs/fs-xfs
+      - run: |
+          mkdir -p "$RUNNER_TEMP/fuse-run"
+          cp -R crates/fs/fs-xfs/. "$RUNNER_TEMP/fuse-run/"
+          cd "$RUNNER_TEMP/fuse-run"
+          bash tests/fuse/run.sh
