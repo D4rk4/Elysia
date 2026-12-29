@@ -56,6 +56,25 @@ fn main() {
     }
     let mut v = RootVolume::mount(FileBlockDevice::open(path).unwrap()).expect("open root");
     let r = v.view().unwrap().superblock().rootino;
+    if env::args().nth(2).as_deref() == Some("trim") {
+        let before = v.view().unwrap().statfs();
+        assert_eq!(v.trim_inode_clusters().unwrap(), 1);
+        assert_eq!(v.view().unwrap().statfs().fdblocks, before.fdblocks + 4);
+        v.unmount().unwrap();
+        return;
+    }
+    if env::args().nth(2).as_deref() == Some("sparse-inodes") {
+        v.transaction(|e| {
+            for n in 0..40 {
+                let i = e.create(r, &format!("member-{n}"), 0o644)?;
+                e.write(i, 0, &[n])?;
+            }
+            Ok(())
+        })
+        .expect("allocate around sparse chunk");
+        v.unmount().unwrap();
+        return;
+    }
     if env::args().nth(2).as_deref() == Some("quota") {
         let q = v.view().unwrap().user_quota(1234).expect("existing dquot");
         assert_eq!(q.block_limit, 4);

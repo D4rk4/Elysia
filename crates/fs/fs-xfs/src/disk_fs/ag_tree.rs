@@ -193,7 +193,8 @@ fn inode_record(r: &InobtRec, sparse: bool) -> Record {
     b[..4].copy_from_slice(&r.startino.to_be_bytes());
     b[4..8].copy_from_slice(&u32::from(r.freecount).to_be_bytes());
     if sparse {
-        b[6] = 64;
+        b[4..6].copy_from_slice(&r.holemask.to_be_bytes());
+        b[6] = r.count;
     }
     b[8..16].copy_from_slice(&r.free_bitmap.to_be_bytes());
     b

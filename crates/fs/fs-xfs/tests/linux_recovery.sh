@@ -323,3 +323,23 @@ PY
 unmount_image
 xfs_repair -n "$oracle"
 echo "PASS rootfs: Linux recovered an atomic cross-directory upgrade with an open victim"
+
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
+mkfs.xfs -f -q "${geometry[@]}" -m "crc=1,finobt=1,inobtcount=1,reflink=1,rmapbt=1,bigtime=1" -i sparse=1 "$oracle"
+cargo run --offline --release --quiet --example rootfs -- "$oracle" trim
+xfs_repair -n "$oracle"
+cargo run --offline --release --quiet --example rootfs -- "$oracle" sparse-inodes
+xfs_repair -n "$oracle"
+mount_image "$oracle" rw
+python3 - "$mnt" <<'PY'
+from pathlib import Path
+import sys
+root=Path(sys.argv[1])
+for k in range(40):
+    assert (root/f"member-{k}").read_bytes()==bytes([k])
+(root/"added-by-linux").write_bytes(b"ok")
+PY
+unmount_image
+xfs_repair -n "$oracle"
+echo "PASS rootfs: Rust and Linux allocated around a sparse inode chunk"

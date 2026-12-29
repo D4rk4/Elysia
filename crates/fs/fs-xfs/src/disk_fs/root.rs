@@ -264,9 +264,20 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             let base = u64::from(ag.seqno) * u64::from(sb.agblocks) * 4096;
             if ag.flcount as usize != ag.fl_blocks.len()
                 || ag.inobt_recs.iter().any(|r| {
-                    r.holemask != 0
-                        || r.startino % 32 != 0
-                        || u32::from(r.freecount) != r.free_bitmap.count_ones()
+                    let present = r.present();
+                    let sparse = sb.features_incompat & XFS_SB_FEAT_INCOMPAT_SPINODES != 0;
+                    let shape = if sparse {
+                        r.startino % 64 == 0
+                            && matches!(r.holemask, 0 | 0xff | 0xff00)
+                            && (r.holemask == 0 || read_be_u32(&self.sb_raw, 228) == 4)
+                            && u32::from(r.count) == present.count_ones()
+                    } else {
+                        r.holemask == 0 && r.startino % 32 == 0
+                    };
+                    !shape
+                        || r.startino.checked_add(63).is_none()
+                        || !present & !r.free_bitmap != 0
+                        || u32::from(r.freecount) != (r.free_bitmap & present).count_ones()
                 })
             {
                 return Err(XfsError::UnsupportedVersion);
@@ -326,7 +337,12 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 &self.meta_uuid,
             )?;
             if cnt != to_cntbt_order(&free_tree_to_recs(&ag.free_tree)?)
-                || ag.inobt_recs.len() as u64 * 64 != u64::from(ag.icount)
+                || ag
+                    .inobt_recs
+                    .iter()
+                    .map(|r| u64::from(r.present().count_ones()))
+                    .sum::<u64>()
+                    != u64::from(ag.icount)
                 || ag
                     .inobt_recs
                     .iter()
@@ -773,6 +789,65 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
             xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
             fs.dev.write_bytes(off, &raw)?;
             fs.log_txn(ino, b"times")
+        })
+    }
+}
+
+impl<D: XfsBlockDevice> RootVolume<D> {
+    /// Return empty 16 KiB inode clusters to the free-space trees on
+    /// spinodes volumes. Keep at least one cluster in each chunk.
+    /// Returns the number of clusters reclaimed.
+    pub fn trim_inode_clusters(&mut self) -> Result<usize> {
+        self.transaction(|edit| {
+            let fs = &mut edit.fs;
+            if fs.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_SPINODES == 0
+                || read_be_u32(&fs.sb_raw, 228) != 4
+            {
+                return Err(XfsError::UnsupportedVersion);
+            }
+            let mut freed = Vec::new();
+            for ag in &mut fs.ags {
+                for rec in &mut ag.inobt_recs {
+                    if rec.holemask != 0 {
+                        continue;
+                    }
+                    let half = if rec.free_bitmap >> 32 == u64::from(u32::MAX) {
+                        1
+                    } else if rec.free_bitmap as u32 == u32::MAX {
+                        0
+                    } else {
+                        continue;
+                    };
+                    rec.holemask = 0xff << (8 * half);
+                    rec.count = 32;
+                    rec.freecount = rec
+                        .freecount
+                        .checked_sub(32)
+                        .ok_or(XfsError::InvalidGeometry)?;
+                    ag.icount = ag.icount.checked_sub(32).ok_or(XfsError::InvalidGeometry)?;
+                    ag.ifree = ag.ifree.checked_sub(32).ok_or(XfsError::InvalidGeometry)?;
+                    fs.sb.icount = fs
+                        .sb
+                        .icount
+                        .checked_sub(32)
+                        .ok_or(XfsError::InvalidGeometry)?;
+                    fs.sb.ifree = fs
+                        .sb
+                        .ifree
+                        .checked_sub(32)
+                        .ok_or(XfsError::InvalidGeometry)?;
+                    freed.push(
+                        (u64::from(ag.seqno) << fs.agblklog)
+                            + u64::from(rec.startino / 8)
+                            + 4 * half,
+                    );
+                }
+            }
+            for &block in &freed {
+                fs.free_blocks_fsbno(block, 4)?;
+            }
+            fs.dirty = !freed.is_empty();
+            Ok(freed.len())
         })
     }
 }

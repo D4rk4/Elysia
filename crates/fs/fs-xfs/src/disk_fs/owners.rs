@@ -121,18 +121,24 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         for ag in &self.ags {
             let base = u64::from(ag.seqno) << shift;
             for r in &ag.inobt_recs {
-                o.add(
-                    shift,
-                    Extent {
-                        state: ExtentState::Normal,
-                        start_off: 0,
-                        start_block: base + u64::from(r.startino / 8),
-                        block_count: 8,
-                    },
-                    INODES,
-                    0,
-                    false,
-                )?;
+                for half in 0..2 {
+                    match (r.holemask >> (half * 8)) & 0xff {
+                        0 => o.add(
+                            shift,
+                            Extent {
+                                state: ExtentState::Normal,
+                                start_off: 0,
+                                start_block: base + u64::from(r.startino / 8) + 4 * half,
+                                block_count: 4,
+                            },
+                            INODES,
+                            0,
+                            false,
+                        )?,
+                        0xff => (),
+                        _ => return Err(XfsError::UnsupportedVersion),
+                    }
+                }
                 for bit in 0..64 {
                     if r.free_bitmap & (1 << bit) != 0 {
                         continue;

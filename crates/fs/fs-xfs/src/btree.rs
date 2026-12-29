@@ -57,6 +57,17 @@ pub struct InobtRec {
 }
 
 impl InobtRec {
+    /// Mask of physically present inode slots. A sparse hole is also set
+    /// in the free bitmap, but no inode may be allocated in it.
+    pub(crate) fn present(&self) -> u64 {
+        let mut holes = self.holemask;
+        let mut mask = u64::MAX;
+        while holes != 0 {
+            mask &= !(15u64 << (holes.trailing_zeros() * 4));
+            holes &= holes - 1;
+        }
+        mask
+    }
     /// Allocates the lowest-numbered free inode inside this chunk.
     ///
     /// Returns the AG-relative inode number if one is available.
@@ -64,7 +75,7 @@ impl InobtRec {
         if self.freecount == 0 || self.free_bitmap == 0 {
             return None;
         }
-        let bit = self.free_bitmap.trailing_zeros();
+        let bit = (self.free_bitmap & self.present()).trailing_zeros();
         if bit >= 64 {
             return None;
         }
@@ -86,6 +97,9 @@ impl InobtRec {
             return Err(XfsError::InvalidGeometry);
         }
         let mask = 1u64 << rel;
+        if self.present() & mask == 0 {
+            return Err(XfsError::InvalidGeometry);
+        }
         if (self.free_bitmap & mask) != 0 {
             return Err(XfsError::ExtentOverlap);
         }
@@ -104,7 +118,7 @@ impl InobtRec {
         if rel >= 64 {
             return false;
         }
-        (self.free_bitmap & (1u64 << rel)) == 0
+        self.holemask & (1 << (rel / 4)) == 0 && (self.free_bitmap & (1u64 << rel)) == 0
     }
 }
 

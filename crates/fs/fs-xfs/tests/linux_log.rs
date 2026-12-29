@@ -832,3 +832,37 @@ fn offline_secondary_repair_refuses_mismatched_uuid() {
     assert!(RootVolume::repair_counters(&mut t).is_err());
     assert!(t.writes.is_empty());
 }
+
+#[test]
+fn sparse_clusters_are_reclaimable_and_holes_are_never_allocated() {
+    use fs_xfs::crc32c::xfs_write_crc;
+    let mut image = trace().dev.into_inner();
+    for ag in [0, 128 * 4096] {
+        let sb = &mut image[ag..ag + 512];
+        sb[219] |= 2;
+        sb[228..232].copy_from_slice(&4u32.to_be_bytes());
+        xfs_write_crc(sb, 224);
+    }
+    let inobt = &mut image[3 * 4096..4 * 4096];
+    inobt[62] = 64;
+    xfs_write_crc(inobt, 52);
+    let mut v = RootVolume::mount(MemBlockDevice::from_vec(image)).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    assert_eq!(v.trim_inode_clusters(), Ok(1));
+    assert_eq!(v.trim_inode_clusters(), Ok(0));
+    assert_eq!(v.view().unwrap().statfs().ifree, 31);
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    for group in 0..4 {
+        v.transaction(|e| {
+            for n in 0..10 {
+                let i = e.create(r, &format!("f{group}-{n}"), 0o600)?;
+                assert!(!(96..128).contains(&i));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let fs = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(fs.view().unwrap().readdir(r).unwrap().len(), 40);
+    assert_eq!(fs.view().unwrap().statfs().icount, 96);
+}

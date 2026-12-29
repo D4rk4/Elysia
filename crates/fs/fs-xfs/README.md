@@ -65,9 +65,9 @@ from the caller, including nanoseconds. The library has no clock.
 
 Start with the exact `mkfs.xfs` options in [the Linux test](tests/linux_recovery.sh).
 The tests use 4 KiB blocks and directory blocks, 512-byte sectors and inodes,
-ftype, a little-endian v2 journal without stripe padding and full inode chunks.
-They exercise classic layouts and combinations of finobt, inobtcount, sparse
-inode support with no actual holes, bigtime, reflink and rmapbt. The writer
+ftype and a little-endian v2 journal without stripe padding. They exercise
+classic layouts and combinations of finobt, inobtcount, sparse inode chunks,
+bigtime, reflink and rmapbt. The writer
 also accepts nrext64 within its extent count limits. Check a target layout
 explicitly before deployment. Default mkfs features vary.
 
@@ -75,7 +75,7 @@ explicitly before deployment. Default mkfs features vary.
 | --- | --- |
 | Transactions and replay | Committed buffer, inode and inode-create records, cancellations, LSN and CRC handling, log wrap and external devices. Read-only replay can tolerate torn tails. Writable recovery can replace a final torn two-sector record when the recovered boundary matches exactly. |
 | Deferred work | Classic 64-bit EFI free intents with EFD completion on volumes without quotas, reflink or rmapbt. Other unresolved work, including mapping, refcount, reverse-map and attribute intents, can prevent writable recovery. Dirty quota log items are unsupported. |
-| Allocation | Full inode chunks, multilevel free-space and inode trees, BMBT growth and shrink, sparse and unwritten ranges, partial writes, truncate, hole punching and fallocate. Repacking is bounded to 1020 extra AG tree blocks and 4096 BMBT blocks per level. |
+| Allocation | New 64-inode chunks, reclamation of unused 32-inode halves with `trim_inode_clusters`, multilevel free-space and inode trees, BMBT growth and shrink, sparse and unwritten ranges, partial writes, truncate, hole punching and fallocate. Repacking is bounded to 1020 extra AG tree blocks and 4096 BMBT blocks per level. |
 | Namespace | UTF-8 string API, regular files, directories, inline symlinks, hard links and atomic rename with optional replacement. Shortform, block, leaf and one node level of directory indexes with one free-space block. |
 | Attributes | Shortform and one attribute leaf in one contiguous mapping. Remote values up to 64 KiB. No general attribute node tree. |
 | Sharing | Reflink of written data, copy-on-write updates, multilevel refcount and reverse-map trees. No pending Linux COW staging reservations. |
@@ -83,7 +83,8 @@ explicitly before deployment. Default mkfs features vary.
 | Growth and repair | `grow` extends a pre-expanded device to whole AG boundaries, up to 128 new groups per call. `repair_counters` recomputes superblock totals and replaces damaged secondary checksums only with matching geometry and UUID on a clean volume. Damaged trees and primary headers require other repair tools. |
 | Realtime | Read direct extents and create or replace a whole realtime file with `replace_realtime`. Classic one-block bitmap and summary, one block per extent, contiguous allocation, no quotas, reflink or reverse maps. Ordinary edits reject realtime files. |
 
-Unsupported write layouts include actual sparse inode holes, separate metadata
+Unsupported write layouts include sparse holes smaller than one 16 KiB
+inode cluster, separate metadata
 UUIDs, parent pointers, metadata directories and exchange-range features.
 Some layouts remain readable. Write support can also be denied by individual
 inode formats, resource limits or unsupported log records.
