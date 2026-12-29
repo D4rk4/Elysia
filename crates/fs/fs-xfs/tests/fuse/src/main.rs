@@ -141,15 +141,8 @@ impl Mount {
     }
 }
 impl Filesystem for Mount {
-    fn init(&mut self, _: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
-        // Linux uapi/linux/fuse.h. The worker exclusively owns the image.
-        // Let the kernel coalesce tiny appends on writeback-capable mounts.
-        const WRITEBACK_CACHE: u64 = 1 << 16;
-        if config.add_capabilities(WRITEBACK_CACHE).is_err() {
-            eprintln!("kernel FUSE writeback unavailable");
-        }
-        Ok(())
-    }
+    // Keep write-through mode. Linux writeback can serve a cached read
+    // without calling read(), so this adapter cannot then maintain atime.
     fn flush(&mut self, _: &Request<'_>, i: u64, _: u64, _: u64, r: ReplyEmpty) {
         done(r, self.v.fsync(self.ino(i)))
     }
@@ -295,7 +288,7 @@ impl Filesystem for Mount {
         _: u64,
         off: i64,
         data: &[u8],
-        write_flags: u32,
+        _: u32,
         _: i32,
         _: Option<u64>,
         r: ReplyWrite,
@@ -306,12 +299,8 @@ impl Filesystem for Mount {
         }
         let x = self.v.transaction(|e| {
             let n = e.write(i, off as u64, data)?;
-            // Cached writes carry data. Linux sends the original mtime and
-            // ctime via setattr, independently of writeback scheduling.
-            if write_flags & fuser::consts::FUSE_WRITE_CACHE == 0 {
-                let t = Some(stamp(SystemTime::now()));
-                e.set_times(i, None, t, t)?;
-            }
+            let t = Some(stamp(SystemTime::now()));
+            e.set_times(i, None, t, t)?;
             Ok(n)
         });
         match x {
