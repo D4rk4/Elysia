@@ -25,7 +25,7 @@ pub trait XfsBlockDevice {
     /// # Errors
     /// Returns [`XfsError`] if the backing device cannot persist writes.
     fn flush(&mut self) -> Result<(), XfsError> {
-        Ok(())
+        Err(XfsError::UnsupportedVersion)
     }
 }
 

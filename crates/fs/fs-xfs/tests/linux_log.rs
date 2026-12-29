@@ -272,3 +272,129 @@ fn torn_commit_does_not_publish_staged_metadata() {
     img[t.writes[commit].0 as usize + 512 + 31] ^= 1;
     verify_cut(img, false);
 }
+
+use fs_xfs::disk_fs::RootVolume;
+#[test]
+fn rootfs_wrap_and_reopen() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(root, "state", 0o600)?;
+            e.write(i, 0, b"abcdef")?;
+            Ok(i)
+        })
+        .unwrap();
+    for n in 0..32u8 {
+        v.transaction(|e| {
+            e.write(ino, 2, &[n])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v.view().unwrap().read(ino, 2, 1).unwrap(), [n]);
+    }
+    v.fsync(ino).unwrap();
+    let t = v.unmount().unwrap();
+    assert!(
+        t.writes
+            .iter()
+            .filter(|(off, _)| *off == LOG as u64)
+            .count()
+            > 2
+    );
+    let fs = DiskXfs::mount(t).unwrap();
+    assert_eq!(fs.read(ino, 0, 6).unwrap(), b"ab\x1fdef");
+    fs.fsck_invariants().unwrap();
+}
+
+#[test]
+fn rootfs_aborted_changes_do_not_leak() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let before = v.view().unwrap().statfs();
+    assert_eq!(
+        v.transaction(|e| {
+            e.create(root, "bad", 0o644)?;
+            let _ = e.create(root, "bad", 0o600);
+            Ok(())
+        }),
+        Err(XfsError::AlreadyExists)
+    );
+    assert_eq!(v.view().unwrap().statfs(), before);
+    assert_eq!(
+        v.view().unwrap().lookup(root, "bad"),
+        Err(XfsError::NotFound)
+    );
+    assert!(v.unmount().unwrap().writes.is_empty());
+}
+
+#[test]
+fn rootfs_every_write_boundary_overwrite_and_recover_twice() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(root, "a", 0o600)?;
+            e.write(i, 0, b"before")?;
+            Ok(i)
+        })
+        .unwrap();
+    let t = v.unmount().unwrap();
+    let mut image = t.dev.as_slice().to_vec();
+    t.writes.clear();
+    t.barriers.clear();
+    let mut v = RootVolume::mount(&mut *t).unwrap();
+    v.transaction(|e| {
+        e.write(ino, 0, b"after!")?;
+        e.rename(root, "a", root, "b", false)
+    })
+    .unwrap();
+    let t = v.unmount().unwrap();
+    let commit = t.barriers[3];
+    for i in 0..=t.writes.len() {
+        let mut d = MemBlockDevice::from_vec(image.clone());
+        for _ in 0..2 {
+            let recovered = RootVolume::mount(d).unwrap();
+            let fs = recovered.view().unwrap();
+            let (name, expected) = if i < commit {
+                ("a", b"before")
+            } else {
+                ("b", b"after!")
+            };
+            assert_eq!(fs.lookup(root, name), Ok(ino));
+            assert_eq!(fs.read(ino, 0, 6).unwrap(), expected);
+            d = recovered.unmount().unwrap();
+        }
+        if let Some((off, data)) = t.writes.get(i) {
+            let start = *off as usize;
+            image[start..start + data.len()].copy_from_slice(data);
+        }
+    }
+}
+
+#[test]
+fn rootfs_inode_growth_and_names() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    for i in 0..8 {
+        v.transaction(|e| {
+            for n in 0..10 {
+                e.create(root, &format!("file-{i}-{n}"), 0o644)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    v.transaction(|e| {
+        e.unlink(root, "file-1-2")?;
+        e.rename(root, "file-7-9", root, "file-2-2", false)
+    })
+    .unwrap();
+    let fs = DiskXfs::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(fs.readdir(root).unwrap().len(), 78);
+    fs.fsck_invariants().unwrap();
+}

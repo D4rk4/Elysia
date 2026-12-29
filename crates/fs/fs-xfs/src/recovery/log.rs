@@ -159,7 +159,9 @@ impl Log {
         } else if first == last {
             // The whole log is one cycle, so the head sits at block 0.
             0
-        } else if last.wrapping_add(1) == first {
+        } else if last.wrapping_add(1) == first
+            || (last == HEADER_MAGIC - 1 && first == HEADER_MAGIC + 1)
+        {
             self.cycle_start(reader, 0, last_blk, last)?
         } else {
             // Cycles that aren't one pass apart only come from a log in the
@@ -304,6 +306,51 @@ pub(super) enum LogState {
     Clean,
     /// Replay these records, tail first.
     Dirty(Vec<Record>),
+}
+
+/// No writes are permitted when the physical end differs from the end
+/// recovered by the tolerant read-only scanner (e.g. a torn last record).
+pub(super) fn cursor<R: BlockRead>(
+    reader: &mut R,
+    sb: &Superblock,
+) -> Result<(super::write::Cursor, bool)> {
+    let log = Log::new(sb)?;
+    let Some(Head::At(head)) = log.head(reader)? else {
+        return Err(refuse());
+    };
+    let last = log.last_before(reader, head, sb)?;
+    if last.next != head || !last.crc_ok || (last.fmt != FMT_LINUX_LE && !last.is_unmount()) {
+        return Err(refuse());
+    }
+    let mut cycle = (last.lsn >> 32) as u32;
+    if head <= last.start {
+        cycle = cycle.checked_add(1).ok_or_else(refuse)?;
+        if cycle == HEADER_MAGIC {
+            cycle += 1;
+        }
+    }
+    if !last.is_unmount() {
+        let records = log
+            .read_range(reader, sb, last.tail_lsn, head)?
+            .map_err(|_| refuse())?;
+        if records.first().map(|r| r.lsn) != Some(last.tail_lsn)
+            || !super::replay::can_checkpoint(&records)?
+        {
+            return Err(refuse());
+        }
+        if log.distance(last.tail_lsn & 0xffff_ffff, head) + 2 >= log.bbnum {
+            return Err(refuse());
+        }
+    }
+    Ok((
+        super::write::Cursor {
+            previous: last.start as u32,
+            cycle,
+            block: head as u32,
+            capacity: u32::try_from(log.bbnum).map_err(|_| refuse())?,
+        },
+        last.is_unmount(),
+    ))
 }
 
 /// Find the head and tail and read the records between them.

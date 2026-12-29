@@ -27,21 +27,9 @@ pub const XFS_DIR2_SF_MAX_BYTES: usize = 156;
 pub const fn xfs_da_hashname(name: &[u8]) -> u32 {
     let mut hash: u32 = 0;
     let mut i = 0usize;
-    while i + 4 <= name.len() {
-        let word = ((name[i] as u32) << 21)
-            | ((name[i + 1] as u32) << 14)
-            | ((name[i + 2] as u32) << 7)
-            | (name[i + 3] as u32);
-        hash = word ^ hash.rotate_left(7);
-        i += 4;
-    }
-    if i < name.len() {
-        let mut tail = 0u32;
-        while i < name.len() {
-            tail = (tail << 7) | (name[i] as u32);
-            i += 1;
-        }
-        hash = tail ^ hash.rotate_left(7);
+    while i < name.len() {
+        hash = hash.rotate_left(7) ^ name[i] as u32;
+        i += 1;
     }
     hash
 }

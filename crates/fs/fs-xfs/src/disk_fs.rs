@@ -5,6 +5,7 @@
 //! directory (`SF`, `XDB3`, `XDD3`), shortform extended attributes (`attr` fork),
 //! v3 dinodes, and internal `XLOG` journal frames straight to the backing block device.
 
+mod root;
 use crate::XfsError;
 use crate::ag::{XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC};
 use crate::ag::{XFS_AGFL_CRC_OFFSET, XFS_AGFL_MAGIC};
@@ -32,6 +33,7 @@ use crate::xlog::XlogRing;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+pub use root::{Edit, RootVolume};
 
 /// Null AG inode pointer (`NULLAGINO`).
 pub const NULLAGINO: u32 = 0xffff_ffff;
@@ -1218,9 +1220,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     continue;
                 }
             };
-            let byte_off = fsbno_to_byte(fsbno, self.agblklog, self.sb.agblocks, bs)?;
-            self.dev
-                .write_data(byte_off + inner as u64, &payload[written..written + chunk])?;
+            self.overwrite(
+                &mut exts,
+                lblk,
+                fsbno,
+                inner,
+                &payload[written..written + chunk],
+            )?;
             written += chunk;
         }
 
@@ -1348,18 +1354,16 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             let zero_len = (bs as usize - head_inner).min(len as usize);
             if let Some((phys, false)) = find_extent_for_lblk(&exts, lblk) {
                 let z = alloc::vec![0u8; zero_len];
-                let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                self.dev.write_data(byte_off + head_inner as u64, &z)?;
+                self.overwrite(&mut exts, lblk, phys, head_inner, &z)?;
             }
         }
         // Zero partial tail block if unaligned and distinct from head.
         let tail_inner = (end % bs) as usize;
-        if tail_inner != 0 && (offset / bs) != ((end - 1) / bs) {
+        if tail_inner != 0 && (head_inner == 0 || (offset / bs) != ((end - 1) / bs)) {
             let lblk = end / bs;
             if let Some((phys, false)) = find_extent_for_lblk(&exts, lblk) {
                 let z = alloc::vec![0u8; tail_inner];
-                let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                self.dev.write_data(byte_off, &z)?;
+                self.overwrite(&mut exts, lblk, phys, 0, &z)?;
             }
         }
 
@@ -1373,9 +1377,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             }
             exts = kept;
             di.nblocks = di.nblocks.saturating_sub(freed);
-            self.store_data_extents(&mut di, &exts)?;
-            self.write_inode(&di)?;
         }
+        self.store_data_extents(&mut di, &exts)?;
+        self.write_inode(&di)?;
         self.log_txn(ino, b"punch_hole")?;
         Ok(freed)
     }
@@ -1394,7 +1398,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         if new_size < di.size {
             let keep_lblks = new_size.div_ceil(bs);
             let exts = self.load_data_extents(&di)?;
-            let (kept, removed) = split_remove_logical_range(&exts, keep_lblks, u64::MAX);
+            let (mut kept, removed) = split_remove_logical_range(&exts, keep_lblks, u64::MAX);
             let mut freed = 0u64;
             for ext in removed {
                 self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
@@ -1406,8 +1410,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 let last_lblk = new_size / bs;
                 if let Some((phys, false)) = find_extent_for_lblk(&kept, last_lblk) {
                     let z = alloc::vec![0u8; bs as usize - rem];
-                    let byte_off = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
-                    self.dev.write_data(byte_off + rem as u64, &z)?;
+                    self.overwrite(&mut kept, last_lblk, phys, rem, &z)?;
                 }
             }
             di.nblocks = di.nblocks.saturating_sub(freed);
@@ -1515,7 +1518,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 {
                     return Err(XfsError::InvalidFileType);
                 }
-                let victim_di = self.read_inode(victim_meta.ino)?;
+                let mut victim_di = self.read_inode(victim_meta.ino)?;
                 let victim_ftype = victim_meta.ftype;
                 let victim_ino = victim_meta.ino;
                 if victim_ftype == FileType::Directory {
@@ -1524,12 +1527,18 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                         return Err(XfsError::NotEmpty);
                     }
                     old_parent.nlink = old_parent.nlink.saturating_sub(1);
-                } else {
-                    for ext in self.load_data_extents(&victim_di)? {
-                        self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
-                    }
                 }
-                self.free_inode(victim_ino)?;
+                if victim_di.nlink > 1 && victim_ftype != FileType::Directory {
+                    victim_di.nlink -= 1;
+                    self.write_inode(&victim_di)?;
+                } else {
+                    if victim_di.format != 1 {
+                        for ext in self.load_data_extents(&victim_di)? {
+                            self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
+                        }
+                    }
+                    self.free_inode(victim_ino)?;
+                }
                 let dst_remove_idx = old_entries
                     .iter()
                     .position(|e| e.name == new_name)
@@ -1597,7 +1606,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 {
                     return Err(XfsError::InvalidFileType);
                 }
-                let victim_di = self.read_inode(victim_meta.ino)?;
+                let mut victim_di = self.read_inode(victim_meta.ino)?;
                 let victim_ftype = victim_meta.ftype;
                 let victim_ino = victim_meta.ino;
                 if victim_ftype == FileType::Directory {
@@ -1606,12 +1615,18 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                         return Err(XfsError::NotEmpty);
                     }
                     new_parent.nlink = new_parent.nlink.saturating_sub(1);
-                } else {
-                    for ext in self.load_data_extents(&victim_di)? {
-                        self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
-                    }
                 }
-                self.free_inode(victim_ino)?;
+                if victim_di.nlink > 1 && victim_ftype != FileType::Directory {
+                    victim_di.nlink -= 1;
+                    self.write_inode(&victim_di)?;
+                } else {
+                    if victim_di.format != 1 {
+                        for ext in self.load_data_extents(&victim_di)? {
+                            self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
+                        }
+                    }
+                    self.free_inode(victim_ino)?;
+                }
                 new_entries.remove(dst_idx);
             }
             old_entries.remove(src_idx);
@@ -1692,7 +1707,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let used_d = used_dfork_len(&di);
         // Reserve minimum aligned space for data fork and store attr fork after it.
         let new_forkoff_bytes = if di.forkoff == 0 {
-            used_d.max(8).next_multiple_of(FORKOFF_UNIT)
+            used_d.max(48).next_multiple_of(FORKOFF_UNIT)
         } else {
             di.forkoff as usize * FORKOFF_UNIT
         };
@@ -1914,7 +1929,32 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
 
     fn write_inode(&mut self, di: &RawDinode) -> Result<(), XfsError> {
         let off = self.ino_to_byte_offset(di.ino)?;
-        let raw = di.encode(usize::from(self.sb.inodesize), self.meta_uuid)?;
+        let mut raw = di.encode(usize::from(self.sb.inodesize), self.meta_uuid)?;
+        if self.ongoing() {
+            let mut old = [0; 512];
+            self.dev.read_bytes(off, &mut old)?;
+            if old.starts_with(b"IN") {
+                if read_be_u16(&old, 2) != 0 && di.mode != 0 {
+                    for range in [
+                        6..8,
+                        20..32,
+                        36..40,
+                        44..48,
+                        52..56,
+                        72..76,
+                        84..96,
+                        104..112,
+                        120..152,
+                    ] {
+                        raw[range.clone()].copy_from_slice(&old[range]);
+                    }
+                } else {
+                    raw[92..96]
+                        .copy_from_slice(&read_be_u32(&old, 92).wrapping_add(1).to_be_bytes());
+                }
+                xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
+            }
+        }
         self.dev.write_bytes(off, &raw)
     }
 
@@ -1941,6 +1981,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     fn free_blocks_fsbno(&mut self, fsbno: u64, count: u64) -> Result<(), XfsError> {
+        if let Some(batch) = self.dev.batch.as_mut().filter(|b| b.reusable) {
+            batch.freed.push((fsbno, count));
+            return Ok(());
+        }
+        self.release_blocks(fsbno, count)
+    }
+    fn release_blocks(&mut self, fsbno: u64, count: u64) -> Result<(), XfsError> {
         let agno = (fsbno >> self.agblklog) as usize;
         let agblk = fsbno & ((1u64 << self.agblklog) - 1);
         if agno >= self.ags.len() {
@@ -1970,14 +2017,17 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 }
             }
         }
-        // Extending a Linux inode chunk requires an ICREATE item.
-        if self.dev.batch.is_some() {
+        if self.dev.batch.is_some() && !self.ongoing() {
             return Err(XfsError::NoSpace);
         }
         // Allocate a fresh 64-inode chunk from preferred_ag (or any AG with space).
         let inopblock = self.sb.blocksize / u32::from(self.sb.inodesize);
         let chunk_blks = u64::from(INODE_CHUNK_SIZE / inopblock);
-        let (fsbno, idx) = self.alloc_blocks_any_ag(preferred_ag, chunk_blks)?;
+        let (fsbno, idx) = if self.ongoing() {
+            self.new_chunk(preferred_ag)?
+        } else {
+            self.alloc_blocks_any_ag(preferred_ag, chunk_blks)?
+        };
         let agblk = (fsbno & ((1u64 << self.agblklog) - 1)) as u32;
         let startino = agblk << self.inopblog;
         let zeros = alloc::vec![0u8; chunk_blks as usize * self.sb.blocksize as usize];
@@ -1987,7 +2037,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             self.sb.agblocks,
             u64::from(self.sb.blocksize),
         )?;
-        self.dev.write_bytes(byte_off, &zeros)?;
+        if !self.ongoing() {
+            self.dev.write_bytes(byte_off, &zeros)?;
+        }
         let mut rec = InobtRec {
             startino,
             holemask: 0,
@@ -2024,6 +2076,20 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         if !found {
             return Err(XfsError::NotFound);
+        }
+        if self.ongoing() {
+            let mut dead = self.read_inode(ino)?;
+            dead.mode = 0;
+            dead.nlink = 0;
+            dead.format = 2;
+            dead.size = 0;
+            dead.nblocks = 0;
+            dead.nextents = 0;
+            dead.forkoff = 0;
+            dead.aformat = 2;
+            dead.dfork.clear();
+            dead.afork.clear();
+            self.write_inode(&dead)?;
         }
         self.ags[agno].ifree = self.ags[agno].ifree.saturating_add(1);
         self.sb.ifree = self.sb.ifree.saturating_add(1);
@@ -2129,19 +2195,36 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         entries: &[DirEntry],
     ) -> Result<(), XfsError> {
         let max_d = di.max_dfork_len(usize::from(self.sb.inodesize));
-        if let Ok(sf) = encode_sf_dir(parent_ino, entries, max_d.min(XFS_DIR2_SF_MAX_BYTES))
-            && di.format == 1
+        if let Ok(sf) = encode_sf_dir(
+            parent_ino,
+            entries,
+            if self.ongoing() {
+                max_d
+            } else {
+                max_d.min(XFS_DIR2_SF_MAX_BYTES)
+            },
+        ) && di.format == 1
         {
             di.size = sf.len() as u64;
             di.dfork = sf;
             return Ok(());
         }
-        if self.dev.batch.is_some() {
+        if self.dev.batch.is_some() && !self.ongoing() {
             return Err(XfsError::NoSpace);
+        }
+        if self.ongoing()
+            && di.format != 1
+            && (di.size != 4096 || di.nblocks != 1 || di.format != 2)
+        {
+            return Err(XfsError::UnsupportedVersion);
         }
         // Promote or update single-block `XDB3` directory.
         let bs = u64::from(self.sb.blocksize);
-        let exts = self.load_data_extents(di)?;
+        let exts = if di.format == 1 {
+            Vec::new()
+        } else {
+            self.load_data_extents(di)?
+        };
         let fsbno = if let Some((phys, _)) = find_extent_for_lblk(&exts, 0) {
             phys
         } else {
@@ -2203,6 +2286,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             ag.seqno,
             &cnt_recs,
         )?;
+        // Classic inobt stores a 32-bit free count. Sparse records use
+        // the high three bytes for the hole mask and allocated count.
+        let mut inodes = ag.inobt_recs.clone();
+        if self.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_SPINODES == 0 {
+            for rec in &mut inodes {
+                rec.count = 0;
+                rec.holemask = 0;
+            }
+        }
         let ino_blk = encode_inobt_leaf(
             bs as usize,
             XFS_IBT_CRC_MAGIC,
@@ -2210,7 +2302,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             0,
             self.meta_uuid,
             ag.seqno,
-            &ag.inobt_recs,
+            &inodes,
         )?;
 
         self.dev
@@ -2220,12 +2312,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.dev
             .write_bytes(ag_base + u64::from(ag.inobt_root) * bs, &ino_blk)?;
         if self.has_finobt && ag.finobt_root != 0 {
-            let free_only: Vec<InobtRec> = ag
-                .inobt_recs
-                .iter()
-                .copied()
-                .filter(|r| r.freecount > 0)
-                .collect();
+            let free_only: Vec<InobtRec> =
+                inodes.iter().copied().filter(|r| r.freecount > 0).collect();
             let fino_blk = encode_inobt_leaf(
                 bs as usize,
                 XFS_FIBT_CRC_MAGIC,
@@ -2345,7 +2433,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.sb_raw = sb_raw;
 
         let bs = u64::from(self.sb.blocksize);
-        for agno in 0..self.sb.agcount {
+        for agno in 0..if self.dev.native { 1 } else { self.sb.agcount } {
             let off = u64::from(agno) * u64::from(self.sb.agblocks) * bs;
             self.dev.write_bytes(off, &sb_raw)?;
         }
@@ -2586,6 +2674,12 @@ fn split_remove_logical_range(
 }
 
 fn used_dfork_len(di: &RawDinode) -> usize {
+    if di.format == 2 {
+        return di.nextents as usize * 16;
+    }
+    if di.format == 1 {
+        return di.size as usize;
+    }
     let mut end = di.dfork.len();
     while end > 0 && di.dfork[end - 1] == 0 {
         end -= 1;

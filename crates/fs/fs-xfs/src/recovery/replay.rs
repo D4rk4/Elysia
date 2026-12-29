@@ -112,7 +112,7 @@ fn refuse() -> Error {
 /// Replayed sectors, by 512-byte sector index.
 #[derive(Default)]
 pub(super) struct Overlay {
-    sectors: BTreeMap<u64, Box<[u8; BBSIZE]>>,
+    pub(super) sectors: BTreeMap<u64, Box<[u8; BBSIZE]>>,
 }
 
 impl Overlay {
@@ -175,6 +175,19 @@ pub(super) fn recover<R: BlockRead>(reader: &mut R, sb: &Superblock) -> Result<O
         }
     }
     Ok(replay.overlay)
+}
+
+/// An in-place checkpoint must not silently discard any deferred work,
+/// quota changes, or an operation only handled by read-only replay.
+pub(super) fn can_checkpoint(records: &[Record]) -> Result<bool> {
+    for transaction in assemble(records)? {
+        for item in parse_items(&transaction)? {
+            if !matches!(item.magic, LI_BUF | LI_INODE | LI_ICREATE) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether a bmap or exchange intent has no done item after it. Both carry

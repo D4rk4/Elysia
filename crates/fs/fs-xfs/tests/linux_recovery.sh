@@ -132,3 +132,23 @@ cmp "$mnt/after" "$work/result"
 umount "$mnt"
 xfs_repair -n "$oracle"
 echo "PASS linux_recovery: Linux replayed the Elysia buffer transaction"
+
+# Reusable writable mount, directory growth and inode chunk allocation.
+mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
+cargo run --offline --quiet --example rootfs -- "$oracle"
+xfs_repair -n "$oracle"
+mount_image "$oracle" rw
+[[ $(find "$mnt/home" -type f | wc -l) == 78 ]]
+[[ $(cat "$mnt/home/file-7-9") == rootfs ]]
+python3 - "$mnt/home/file-7-9" <<'PY'
+import os,sys
+assert os.getxattr(sys.argv[1],"user.origin")==b"AgeNTOS"
+PY
+printf 'linux data' > "$mnt/linux"
+umount "$mnt"
+cargo run --offline --quiet --example rootfs -- "$oracle" check-linux
+mount_image "$oracle" ro
+[[ $(cat "$mnt/linux") == "linux edit" ]]
+umount "$mnt"
+xfs_repair -n "$oracle"
+echo "PASS rootfs: Linux and Rust alternated writes, verified names, counts, data and xattrs"

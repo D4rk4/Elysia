@@ -1,5 +1,4 @@
-//! Native Linux XLOG recovery. The private Elysia frame codec is deliberately
-//! not involved. Nothing recovered here is ever checkpointed to the device.
+//! Native Linux XLOG recovery. Only an explicit writable open can checkpoint.
 
 use crate::{
     XfsError,
@@ -116,6 +115,54 @@ pub(crate) struct View<D> {
 }
 
 impl<D: XfsBlockDevice> View<D> {
+    pub(crate) fn begin(
+        &mut self,
+        disk: DiskSuperblock,
+        raw: &[u8; 512],
+        recover: bool,
+    ) -> Result<Batch> {
+        if !self.native || self.batch.is_some() {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        let sb = Superblock {
+            metadata_uuid: disk.uuid,
+            disk,
+            logstart: read_be_u64(raw, 48),
+            blocklog: raw[120],
+            agblklog: raw[124],
+            inopblog: raw[123],
+            log_incompat: read_be_u32(raw, 220),
+        };
+        let base = sb.fsblock_byte_offset(sb.logstart);
+        let (mut pos, clean) = log::cursor(&mut &self.inner, &sb)?;
+        if !clean {
+            if !recover {
+                return Err(XfsError::InvalidLogRecord);
+            }
+            let marker = pos.clean(sb.uuid)?;
+            let end = base + u64::from(pos.capacity) * 512;
+            if self
+                .overlay
+                .sectors
+                .keys()
+                .any(|s| (base..end).contains(&(s * 512)))
+            {
+                return Err(XfsError::InvalidLogRecord);
+            }
+            for (s, bytes) in &self.overlay.sectors {
+                self.inner.write_bytes(s * 512, &bytes[..])?;
+            }
+            self.inner.flush()?;
+            pos.submit(&mut self.inner, base, &marker)?;
+            self.inner.flush()?;
+            self.overlay = replay::Overlay::default();
+            pos.advance(2)?;
+        }
+        if self.replayed_sectors() != 0 {
+            return Err(XfsError::InvalidLogRecord);
+        }
+        Ok(Batch::resume(base, sb.uuid, pos))
+    }
     pub(crate) fn write_data(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         if let Some(batch) = &mut self.batch {
             return batch.stage(&self.inner, offset, data, true);

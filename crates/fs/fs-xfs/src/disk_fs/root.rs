@@ -1,0 +1,361 @@
+//! Single-writer native XFS v5 mount. One transaction at a time, synchronous
+//! commit and checkpoint. The ordinary DiskXfs mount remains read-only.
+use super::*;
+type Result<T> = core::result::Result<T, XfsError>;
+
+/// Experimental root volume. The supplied partition must be exclusively
+/// owned and its flush must reach stable media. Use disposable images only.
+pub struct RootVolume<D: XfsBlockDevice> {
+    fs: Option<DiskXfs<D>>,
+}
+
+/// Scoped transaction. Even an ignored mutation error aborts the transaction.
+pub struct Edit<'a, D: XfsBlockDevice> {
+    fs: &'a mut DiskXfs<D>,
+    failure: Option<XfsError>,
+}
+
+impl<D: XfsBlockDevice> RootVolume<D> {
+    /// Mount a classic native v5 image. Check all supported geometry before
+    /// checkpointing recoverable transactions. Refuse deferred operations.
+    pub fn mount(dev: D) -> Result<Self> {
+        let mut fs = DiskXfs::mount(dev)?;
+        fs.check_profile()?;
+        fs.dev.inner.flush()?;
+        fs.dev.begin(fs.sb, &fs.sb_raw, true)?;
+        fs.read_only = false;
+        Ok(Self { fs: Some(fs) })
+    }
+
+    /// Access reads without exposing any mutable DiskXfs escape hatch.
+    pub fn view(&self) -> Result<&DiskXfs<D>> {
+        self.fs.as_ref().ok_or(XfsError::InvalidLogRecord)
+    }
+    /// After an ambiguous I/O failure, all reads and writes require a remount.
+    pub fn is_shutdown(&self) -> bool {
+        self.fs.is_none()
+    }
+    /// Commit all changes atomically. No home data is overwritten before
+    /// commit. Failed edits and preflight errors submit no writes.
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Edit<'_, D>) -> Result<T>) -> Result<T> {
+        let mut fs = self.fs.take().ok_or(XfsError::InvalidLogRecord)?;
+        let backup = (fs.sb, fs.sb_raw, fs.ags.clone());
+        let build = (|| {
+            fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
+            let mut edit = Edit {
+                fs: &mut fs,
+                failure: None,
+            };
+            let value = f(&mut edit)?;
+            if let Some(err) = edit.failure {
+                return Err(err);
+            }
+            if fs.dirty {
+                let released = core::mem::take(&mut fs.dev.batch.as_mut().unwrap().freed);
+                for (block, count) in released {
+                    fs.release_blocks(block, count)?;
+                }
+                for n in 0..fs.ags.len() {
+                    fs.persist_ag(n)?;
+                }
+                fs.persist_superblocks()?;
+                fs.fsck_invariants()?;
+                fs.dev.batch.as_ref().unwrap().check_space()?;
+            }
+            Ok(value)
+        })();
+        let batch = fs.dev.batch.take();
+        match build {
+            Ok(value) => {
+                if fs.dirty {
+                    batch
+                        .ok_or(XfsError::InvalidLogRecord)?
+                        .finish(&mut fs.dev.inner)?;
+                    fs.dirty = false;
+                }
+                self.fs = Some(fs);
+                Ok(value)
+            }
+            Err(err) => {
+                (fs.sb, fs.sb_raw, fs.ags) = backup;
+                fs.dirty = false;
+                self.fs = Some(fs);
+                Err(err)
+            }
+        }
+    }
+    /// Transactions already include a stable commit and checkpoint.
+    pub fn sync(&mut self) -> Result<()> {
+        let mut fs = self.fs.take().ok_or(XfsError::InvalidLogRecord)?;
+        fs.dev.inner.flush()?;
+        self.fs = Some(fs);
+        Ok(())
+    }
+    /// Flush the whole synchronous volume, including directory changes.
+    pub fn fsync(&mut self, ino: u64) -> Result<()> {
+        self.view()?.getattr(ino)?;
+        self.sync()
+    }
+    /// Ensure all acknowledged writes are on disk before releasing the device.
+    pub fn unmount(mut self) -> Result<D> {
+        self.sync()?;
+        Ok(self.fs.take().unwrap().into_device())
+    }
+}
+
+impl<D: XfsBlockDevice> Edit<'_, D> {
+    fn run<T>(&mut self, ino: u64, op: impl FnOnce(&mut DiskXfs<D>) -> Result<T>) -> Result<T> {
+        if let Some(err) = self.failure {
+            return Err(err);
+        }
+        let result = self.fs.check_user_inode(ino).and_then(|_| op(self.fs));
+        self.failure = result.as_ref().err().copied();
+        result
+    }
+    /// Read staged changes.
+    pub fn view(&self) -> &DiskXfs<D> {
+        self.fs
+    }
+    /// Add a regular file.
+    pub fn create(&mut self, parent: u64, name: &str, mode: u16) -> Result<u64> {
+        self.run(parent, |fs| fs.create(parent, name, mode))
+    }
+    /// Add a directory.
+    pub fn mkdir(&mut self, parent: u64, name: &str, mode: u16) -> Result<u64> {
+        self.run(parent, |fs| fs.mkdir(parent, name, mode))
+    }
+    /// Add an inline symbolic link.
+    pub fn symlink(&mut self, parent: u64, name: &str, target: &str) -> Result<u64> {
+        self.run(parent, |fs| fs.symlink(parent, name, target))
+    }
+    /// Write file bytes, preserving previous contents until the commit.
+    pub fn write(&mut self, ino: u64, offset: u64, bytes: &[u8]) -> Result<usize> {
+        self.run(ino, |fs| fs.write(ino, offset, bytes))
+    }
+    /// Shrink or extend a regular file.
+    pub fn truncate(&mut self, ino: u64, len: u64) -> Result<()> {
+        self.run(ino, |fs| fs.truncate(ino, len))
+    }
+    /// Add an unwritten mapping.
+    pub fn fallocate(&mut self, ino: u64, off: u64, len: u64, keep: bool) -> Result<()> {
+        self.run(ino, |fs| fs.fallocate(ino, off, len, keep))
+    }
+    /// Deallocate mappings or zero partial blocks.
+    pub fn punch_hole(&mut self, ino: u64, off: u64, len: u64) -> Result<u64> {
+        self.run(ino, |fs| fs.punch_hole(ino, off, len))
+    }
+    /// Set a shortform extended attribute.
+    pub fn setxattr(&mut self, ino: u64, name: &str, value: &[u8]) -> Result<()> {
+        self.run(ino, |fs| fs.setxattr(ino, name, value, false, false))
+    }
+    /// Remove an extended attribute.
+    pub fn removexattr(&mut self, ino: u64, name: &str) -> Result<()> {
+        self.run(ino, |fs| fs.removexattr(ino, name))
+    }
+    /// Remove one name.
+    pub fn unlink(&mut self, parent: u64, name: &str) -> Result<()> {
+        self.run(parent, |fs| {
+            fs.check_user_inode(fs.lookup(parent, name)?)?;
+            fs.unlink(parent, name)
+        })
+    }
+    /// Atomically move an entry, optionally replacing the destination.
+    pub fn rename(
+        &mut self,
+        parent: u64,
+        name: &str,
+        to: u64,
+        new_name: &str,
+        no_replace: bool,
+    ) -> Result<()> {
+        self.run(parent, |fs| {
+            fs.check_user_inode(to)?;
+            fs.check_user_inode(fs.lookup(parent, name)?)?;
+            match fs.lookup(to, new_name) {
+                Ok(victim) => fs.check_user_inode(victim)?,
+                Err(XfsError::NotFound) => (),
+                Err(e) => return Err(e),
+            }
+            fs.rename(parent, name, to, new_name, no_replace)
+        })
+    }
+}
+
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    pub(super) fn ongoing(&self) -> bool {
+        self.dev.batch.as_ref().is_some_and(|b| b.reusable)
+    }
+    fn check_profile(&self) -> Result<()> {
+        let sb = &self.sb;
+        if !self.dev.native
+            || sb.blocksize != 4096
+            || sb.sectsize != 512
+            || sb.inodesize != 512
+            || sb.features_ro_compat & !XFS_SB_FEAT_RO_COMPAT_FINOBT != 0
+            || sb.features_incompat != XFS_SB_FEAT_INCOMPAT_FTYPE
+            || self.features_log_incompat != 0
+            || self.sb_raw[192] != 0
+            || read_be_u32(&self.sb_raw, 196) > 1
+            || read_be_u16(&self.sb_raw, 176) != 0
+            || self.sb_raw[126] != 0
+            || sb.agblocks % 4 != 0
+        {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        for ag in &self.ags {
+            let base = u64::from(ag.seqno) * u64::from(sb.agblocks) * 4096;
+            if ag.bnolevel != 1
+                || ag.cntlevel != 1
+                || ag.inobt_level != 1
+                || (self.has_finobt && ag.finobt_level != 1)
+                || ag.flcount as usize != ag.fl_blocks.len()
+                || ag.inobt_recs.iter().any(|r| {
+                    r.holemask != 0
+                        || r.startino % 32 != 0
+                        || u32::from(r.freecount) != r.free_bitmap.count_ones()
+                })
+            {
+                return Err(XfsError::UnsupportedVersion);
+            }
+            let mut agi = [0; 512];
+            self.dev.read_bytes(base + 1024, &mut agi)?;
+            if agi[40..296].iter().any(|&b| b != 255) {
+                return Err(XfsError::UnsupportedVersion);
+            }
+            let cnt = load_alloc_btree(
+                &self.dev,
+                base,
+                4096,
+                ag.cntroot,
+                XFS_ABTC_CRC_MAGIC,
+                ag.seqno,
+                &self.meta_uuid,
+            )?;
+            if cnt != to_cntbt_order(&free_tree_to_recs(&ag.free_tree)?)
+                || ag.inobt_recs.len() as u64 * 64 != u64::from(ag.icount)
+                || ag
+                    .inobt_recs
+                    .iter()
+                    .map(|r| u64::from(r.freecount))
+                    .sum::<u64>()
+                    != u64::from(ag.ifree)
+            {
+                return Err(XfsError::ConservationViolation);
+            }
+        }
+        self.fsck_invariants()?;
+        self.check_user_inode(self.sb.rootino)
+    }
+    fn check_user_inode(&self, ino: u64) -> Result<()> {
+        if [64, 72, 160, 168, 232]
+            .iter()
+            .any(|&o| read_be_u64(&self.sb_raw, o) == ino)
+        {
+            return Err(XfsError::InvalidFileType);
+        }
+        let ag = &self.ags[self.ino_to_ag(ino)?];
+        let rel = (ino & ((1u64 << (self.agblklog + self.inopblog)) - 1)) as u32;
+        if !ag.inobt_recs.iter().any(|r| {
+            rel >= r.startino
+                && rel - r.startino < 64
+                && r.free_bitmap & (1 << (rel - r.startino)) == 0
+        }) {
+            return Err(XfsError::NotFound);
+        }
+        let di = self.read_inode(ino)?;
+        if di.nlink == 0
+            || !matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
+            || (di.forkoff != 0 && di.aformat != 1)
+            || (di.ftype() == FileType::Symlink && di.format != 1)
+        {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        Ok(())
+    }
+}
+
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    // Keep old file blocks allocated until the end of the transaction. Data
+    // writes can then precede the log commit without destroying the old file.
+    pub(super) fn overwrite(
+        &mut self,
+        exts: &mut Vec<Extent>,
+        lblk: u64,
+        phys: u64,
+        inner: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        let bs = u64::from(self.sb.blocksize);
+        let old = fsbno_to_byte(phys, self.agblklog, self.sb.agblocks, bs)?;
+        if !self.ongoing() || self.dev.batch.as_ref().is_some_and(|b| b.has_data(old)) {
+            return self.dev.write_data(old + inner as u64, data);
+        }
+        let (new, _) = self.alloc_blocks_any_ag((phys >> self.agblklog) as usize, 1)?;
+        let mut block = alloc::vec![0;bs as usize];
+        if data.len() != block.len() {
+            self.dev.read_bytes(old, &mut block)?;
+        }
+        block[inner..inner + data.len()].copy_from_slice(data);
+        self.dev.write_data(
+            fsbno_to_byte(new, self.agblklog, self.sb.agblocks, bs)?,
+            &block,
+        )?;
+        let (mut kept, _) = split_remove_logical_range(exts, lblk, lblk + 1);
+        insert_or_merge_extent(
+            &mut kept,
+            Extent {
+                state: ExtentState::Normal,
+                start_off: lblk,
+                start_block: new,
+                block_count: 1,
+            },
+        )?;
+        *exts = kept;
+        self.free_blocks_fsbno(phys, 1)
+    }
+
+    /// Initialize two complete 16 KiB inode clusters in logged buffers. A
+    /// free v3 inode also needs its owner, UUID, unlinked terminator and CRC.
+    pub(super) fn new_chunk(&mut self, preferred: usize) -> Result<(u64, usize)> {
+        for step in 0..self.ags.len() {
+            let idx = (preferred + step) % self.ags.len();
+            let runs = self.ags[idx].free_tree.runs();
+            let Some(&(start, _)) = runs
+                .iter()
+                .find(|&&(s, n)| n >= 8 + s.next_multiple_of(8) - s)
+            else {
+                continue;
+            };
+            let aligned = start.next_multiple_of(8);
+            let mut free = FreeExtentTree::new(0, 0);
+            for &(s, n) in runs {
+                if s != start {
+                    free.free(s, n)?;
+                } else {
+                    free.free(s, aligned - s)?;
+                    free.free(aligned + 8, s + n - aligned - 8)?;
+                }
+            }
+            self.ags[idx].free_tree = free;
+            self.sb.fdblocks = self
+                .sb
+                .fdblocks
+                .checked_sub(8)
+                .ok_or(XfsError::ConservationViolation)?;
+            let fsb = ((idx as u64) << self.agblklog) | aligned;
+            let off = fsbno_to_byte(fsb, self.agblklog, self.sb.agblocks, 4096)?;
+            for i in 0..64u64 {
+                let mut raw = [0; 512];
+                raw[..2].copy_from_slice(b"IN");
+                raw[4] = 3;
+                raw[96..100].fill(255);
+                raw[152..160].copy_from_slice(&(fsb * 8 + i).to_be_bytes());
+                raw[160..176].copy_from_slice(&self.meta_uuid);
+                xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
+                self.dev.write_bytes(off + i * 512, &raw)?;
+            }
+            return Ok((fsb, idx));
+        }
+        Err(XfsError::NoSpace)
+    }
+}

@@ -1,6 +1,5 @@
-//! One-shot population of a fresh classic v5 image. The log starts with the
-//! two basic blocks written by mkfs. Never wrap, overwrite that record, or
-//! resume after an I/O failure. Only complete v5 metadata buffers are logged.
+//! Synchronous native v2 buffer transactions. Each commit is checkpointed
+//! before another reservation can use its log space. No concurrent writers.
 //! Layout: XFS Algorithms & Data Structures, Journaling Log, and the on-disk
 //! xfs_log_format.h definitions for XFS_LI_BUF and XFS_TRANS_CHECKPOINT.
 
@@ -10,10 +9,55 @@ use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 const BB: usize = 512;
 const DATA_MAX: usize = 32 * 1024 - BB;
-const CYCLE: u32 = 1;
-const TID: u32 = 1;
-const START: u32 = 2;
-const START_LSN: u64 = ((CYCLE as u64) << 32) | START as u64;
+const TID: u32 = 0x45585953;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cursor {
+    pub(super) previous: u32,
+    pub(super) cycle: u32,
+    pub(super) block: u32,
+    pub(super) capacity: u32,
+}
+impl Cursor {
+    fn lsn(self) -> u64 {
+        (u64::from(self.cycle) << 32) | u64::from(self.block)
+    }
+    fn next_cycle(self) -> Result<u32> {
+        let c = self.cycle.checked_add(1).ok_or(XfsError::Overflow)?;
+        Ok(if c == crate::xlog::XLOG_NATIVE_HEADER_MAGIC {
+            c + 1
+        } else {
+            c
+        })
+    }
+    pub(super) fn advance(&mut self, n: u32) -> Result<()> {
+        self.previous = self.block;
+        self.block = self.block.checked_add(n).ok_or(XfsError::Overflow)?;
+        if self.block >= self.capacity {
+            self.block -= self.capacity;
+            self.cycle = self.next_cycle()?;
+        }
+        Ok(())
+    }
+    pub(super) fn clean(self, uuid: [u8; 16]) -> Result<Vec<u8>> {
+        let mut body = Body::default();
+        body.op(0x20, &[0x6e, 0x55, 0, 0, 0, 0, 0, 0]);
+        body.encode(uuid, self, self.lsn())
+    }
+    pub(super) fn submit<D: XfsBlockDevice>(
+        self,
+        dev: &mut D,
+        base: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let n = bytes.len().min((self.capacity - self.block) as usize * BB);
+        dev.write_bytes(base + u64::from(self.block) * 512, &bytes[..n])?;
+        if n < bytes.len() {
+            dev.write_bytes(base, &bytes[n..])?;
+        }
+        Ok(())
+    }
+}
+
 const STAGE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
@@ -33,26 +77,31 @@ impl Body {
         self.ops += 1;
     }
 
-    fn encode(mut self, uuid: [u8; 16], block: u32, previous: u32, tail: u64) -> Result<Vec<u8>> {
+    fn encode(mut self, uuid: [u8; 16], pos: Cursor, tail: u64) -> Result<Vec<u8>> {
         if self.bytes.is_empty() || self.bytes.len() > DATA_MAX {
             return Err(XfsError::NoSpace);
         }
         self.bytes.resize(self.bytes.len().next_multiple_of(BB), 0);
         let mut h = [0; BB];
         h[..4].copy_from_slice(&crate::xlog::XLOG_NATIVE_HEADER_MAGIC.to_be_bytes());
-        h[4..8].copy_from_slice(&CYCLE.to_be_bytes());
+        h[4..8].copy_from_slice(&pos.cycle.to_be_bytes());
         h[8..12].copy_from_slice(&2u32.to_be_bytes());
         h[12..16].copy_from_slice(&(self.bytes.len() as u32).to_be_bytes());
-        h[16..24].copy_from_slice(&((u64::from(CYCLE) << 32) | u64::from(block)).to_be_bytes());
+        h[16..24].copy_from_slice(&pos.lsn().to_be_bytes());
         h[24..32].copy_from_slice(&tail.to_be_bytes());
-        h[36..40].copy_from_slice(&previous.to_be_bytes());
+        h[36..40].copy_from_slice(&pos.previous.to_be_bytes());
         h[40..44].copy_from_slice(&self.ops.to_be_bytes());
         h[300..304].copy_from_slice(&1u32.to_be_bytes());
         h[304..320].copy_from_slice(&uuid);
         h[320..324].copy_from_slice(&32768u32.to_be_bytes());
         for (i, bb) in self.bytes.chunks_exact_mut(BB).enumerate() {
             h[44 + 4 * i..48 + 4 * i].copy_from_slice(&bb[..4]);
-            bb[..4].copy_from_slice(&CYCLE.to_be_bytes());
+            let cycle = if i as u32 + 1 >= pos.capacity - pos.block {
+                pos.next_cycle()?
+            } else {
+                pos.cycle
+            };
+            bb[..4].copy_from_slice(&cycle.to_be_bytes());
         }
         let mut checksum = crc::digest();
         checksum.update(&h[..328]);
@@ -66,7 +115,7 @@ impl Body {
 // file contents: data writes take a separate path from metadata writes.
 fn buffer_type(data: &[u8]) -> Result<u16> {
     match &data[..4] {
-        b"AB3B" | b"AB3C" | b"IAB3" | b"BMA3" => Ok(4),
+        b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"BMA3" => Ok(4),
         b"XAGF" => Ok(5),
         b"XAFL" => Ok(6),
         b"XAGI" => Ok(7),
@@ -100,6 +149,9 @@ pub(crate) struct Batch {
     meta: BTreeMap<u64, Vec<u8>>,
     data: BTreeMap<u64, Vec<u8>>,
     bytes: usize,
+    cursor: Cursor,
+    pub(crate) reusable: bool,
+    pub(crate) freed: Vec<(u64, u64)>,
 }
 
 impl Batch {
@@ -135,16 +187,33 @@ impl Batch {
             }
             off += n as u64;
         }
-        Ok(Self {
+        let cursor = Cursor {
+            block: 2,
+            previous: 0,
+            cycle: 1,
+            capacity: u32::try_from(length / 512).map_err(|_| XfsError::Overflow)?,
+        };
+        let mut batch = Self::resume(base, uuid, cursor);
+        batch.reusable = false;
+        Ok(batch)
+    }
+    pub(crate) fn resume(base: u64, uuid: [u8; 16], cursor: Cursor) -> Self {
+        Self {
+            cursor,
+            reusable: true,
+            freed: Vec::new(),
             base,
-            length,
+            length: u64::from(cursor.capacity) * 512,
             uuid,
             meta: BTreeMap::new(),
             data: BTreeMap::new(),
             bytes: 0,
-        })
+        }
     }
 
+    pub(crate) fn has_data(&self, off: u64) -> bool {
+        self.data.contains_key(&off)
+    }
     pub(crate) fn stage<D: XfsBlockDevice>(
         &mut self,
         dev: &D,
@@ -208,7 +277,7 @@ impl Batch {
         }
     }
 
-    fn records(&self) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
+    fn records(&self) -> Result<Vec<Vec<u8>>> {
         let mut th = Vec::new();
         for field in [0x5452414eu32, 40, TID, self.meta.len() as u32] {
             th.extend_from_slice(&field.to_le_bytes());
@@ -229,46 +298,48 @@ impl Batch {
         let mut commit = Body::default();
         commit.op(2, &[]);
         bodies.push(commit);
-        let mut block = START;
-        let mut previous = 0;
+        let mut pos = self.cursor;
         let mut encoded = Vec::new();
+        let mut reserved = 2u64;
         for body in bodies {
-            let bytes = body.encode(self.uuid, block, previous, START_LSN)?;
-            previous = block;
-            block += (bytes.len() / BB) as u32;
+            let bytes = body.encode(self.uuid, pos, self.cursor.lsn())?;
+            let n = (bytes.len() / BB) as u32;
+            reserved += u64::from(n);
+            // Preserve the last valid unmount until the commit is durable.
+            if reserved + 2 >= u64::from(self.cursor.capacity) {
+                return Err(XfsError::NoSpace);
+            }
+            pos.advance(n)?;
             encoded.push(bytes);
         }
-        let mut unmount = Body::default();
-        unmount.op(0x20, &[0x6e, 0x55, 0, 0, 0, 0, 0, 0]);
-        let clean = unmount.encode(self.uuid, block, previous, (1u64 << 32) | u64::from(block))?;
-        if u64::from(block + 2) * 512 >= self.length {
-            return Err(XfsError::NoSpace);
-        }
-        Ok((encoded, clean))
+        encoded.push(pos.clean(self.uuid)?);
+        pos.advance(2)?;
+        Ok(encoded)
     }
-
+    pub(crate) fn check_space(&self) -> Result<()> {
+        self.records().map(|_| ())
+    }
     pub(crate) fn finish<D: XfsBlockDevice>(self, dev: &mut D) -> Result<()> {
-        // Preflight *all* encodings and space before submitting the first write.
-        let (records, clean) = self.records()?;
+        let records = self.records()?;
+        let (clean, log) = records.split_last().ok_or(XfsError::InvalidLogRecord)?;
+        let mut pos = self.cursor;
         for (&off, bytes) in &self.data {
             dev.write_bytes(off, bytes)?;
         }
         dev.flush()?;
-        let mut pos = self.base + 1024;
-        for (i, bytes) in records.iter().enumerate() {
-            // Commit is a separate record. All earlier log bytes must be durable.
-            if i + 1 == records.len() {
+        for (i, bytes) in log.iter().enumerate() {
+            if i + 1 == log.len() {
                 dev.flush()?;
             }
-            dev.write_bytes(pos, bytes)?;
-            pos += bytes.len() as u64;
+            pos.submit(dev, self.base, bytes)?;
+            pos.advance((bytes.len() / BB) as u32)?;
         }
         dev.flush()?;
         for (&off, bytes) in &self.meta {
             dev.write_bytes(off, bytes)?;
         }
         dev.flush()?;
-        dev.write_bytes(pos, &clean)?;
+        pos.submit(dev, self.base, clean)?;
         dev.flush()
     }
 }
