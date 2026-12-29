@@ -123,6 +123,22 @@ struct Metadata {
     bytes: Vec<u8>,
 }
 
+struct Allocation {
+    bitmap: Metadata,
+    summary: Metadata,
+    first: Option<usize>,
+}
+
+impl RawDinode {
+    fn supports_rt_replacement(&self) -> bool {
+        self.ftype() == FileType::Regular
+            && self.format == 2
+            && self.anextents == 0
+            && self.nlink == 1
+            && self.max_dfork_len(512) >= 16
+    }
+}
+
 impl<D: XfsBlockDevice> DiskXfs<D> {
     fn rt_meta(&self, field: usize, len: usize) -> Result<Metadata> {
         let di = self.read_inode(read_be_u64(&self.sb_raw, field))?;
@@ -144,9 +160,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     fn write_rt_meta(&mut self, meta: &Metadata, updated: &[u8], kind: u16) -> Result<()> {
-        for (i, page) in updated.as_chunks::<BS>().0.iter().enumerate() {
-            if page != &meta.bytes[i * BS..(i + 1) * BS] {
-                let off = meta.offsets[i];
+        let original = meta.offsets.iter().zip(meta.bytes.as_chunks::<BS>().0);
+        for ((&off, old), page) in original.zip(updated.as_chunks::<BS>().0) {
+            if page != old {
                 let batch = self.dev.batch.as_mut().ok_or(XfsError::InvalidLogRecord)?;
                 batch.buffer_types.insert(off, kind);
                 self.dev.write_bytes(off, page)?;
@@ -155,9 +171,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         Ok(())
     }
 
-    pub(super) fn check_rt_geometry(&self) -> Result<()> {
+    fn rt_geometry(&self) -> Result<Option<Geometry>> {
         if self.dev.inner.realtime().is_none() {
-            return Ok(());
+            return Ok(None);
         }
         if self.shared_enabled()
             || self.rmap_enabled()
@@ -166,8 +182,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         {
             return Err(XfsError::UnsupportedVersion);
         }
-        Geometry::parse(&self.sb_raw)?;
-        Ok(())
+        Geometry::parse(&self.sb_raw).map(Some)
+    }
+
+    pub(super) fn check_rt_geometry(&self) -> Result<()> {
+        self.rt_geometry().map(|_| ())
     }
 
     fn rt_file(&mut self, parent: u64, name: &str) -> Result<RawDinode> {
@@ -177,44 +196,45 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             Err(e) => return Err(e),
         };
         let di = self.read_inode(ino)?;
-        if (!new && !di.realtime)
-            || di.ftype() != FileType::Regular
-            || di.format != 2
-            || di.anextents != 0
-            || di.nlink != 1
-            || di.max_dfork_len(512) < 16
-        {
+        if (!new && !di.realtime) || !di.supports_rt_replacement() {
             return Err(XfsError::UnsupportedVersion);
         }
         Ok(di)
     }
 
-    fn switch_rt(&mut self, g: Geometry, di: &RawDinode, needed: usize) -> Result<usize> {
-        let bm = self.rt_meta(64, g.total.div_ceil(BITS) * BS)?;
-        let sm = self.rt_meta(72, summary_size(g.total))?;
-        let before = scan_bitmap(&bm.bytes, g.total, needed);
-        if before.free as u64 != read_be_u64(&self.sb_raw, 152) || before.summary != sm.bytes {
+    // Both fsck and allocation must see the same free count and summary.
+    fn rt_allocation(&self, g: Geometry, needed: usize) -> Result<Allocation> {
+        let bitmap = self.rt_meta(64, g.total.div_ceil(BITS) * BS)?;
+        let summary = self.rt_meta(72, summary_size(g.total))?;
+        let scan = scan_bitmap(&bitmap.bytes, g.total, needed);
+        if scan.free as u64 != read_be_u64(&self.sb_raw, 152) || scan.summary != summary.bytes {
             return Err(XfsError::ConservationViolation);
         }
+        Ok(Allocation {
+            bitmap,
+            summary,
+            first: scan.start,
+        })
+    }
+
+    fn switch_rt(&mut self, g: Geometry, di: &RawDinode, needed: usize) -> Result<usize> {
+        let allocation = self.rt_allocation(g, needed)?;
         // Select storage before returning the old mapping to the free pool.
-        let first = before.start.ok_or(XfsError::NoSpace)?;
-        let mut bitmap = bm.bytes.clone();
+        let first = allocation.first.ok_or(XfsError::NoSpace)?;
+        let mut bitmap = allocation.bitmap.bytes.clone();
         g.release(&mut bitmap, &self.load_data_extents(di)?)?;
         for i in first..first + needed {
             bitmap[i / 8] &= !(1 << (i % 8));
         }
         let after = scan_bitmap(&bitmap, g.total, 0);
         self.sb_raw[152..160].copy_from_slice(&(after.free as u64).to_be_bytes());
-        self.write_rt_meta(&bm, &bitmap, 19)?;
-        self.write_rt_meta(&sm, &after.summary, 20)?;
+        self.write_rt_meta(&allocation.bitmap, &bitmap, 19)?;
+        self.write_rt_meta(&allocation.summary, &after.summary, 20)?;
         Ok(first * g.width)
     }
 
     fn replace_rt(&mut self, parent: u64, name: &str, bytes: &[u8]) -> Result<u64> {
-        if self.dev.inner.realtime().is_none() {
-            return Err(XfsError::UnsupportedVersion);
-        }
-        let g = Geometry::parse(&self.sb_raw)?;
+        let g = self.rt_geometry()?.ok_or(XfsError::UnsupportedVersion)?;
         let needed = bytes.len().div_ceil(g.width * BS);
         let blocks = needed * g.width;
         if blocks > 4096 {
@@ -222,46 +242,45 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         let mut di = self.rt_file(parent, name)?;
         let first = self.switch_rt(g, &di, needed)?;
-        di.realtime = true;
-        di.size = bytes.len() as u64;
-        di.nblocks = blocks as u64;
-        di.nextents = u32::from(needed > 0);
-        di.dfork.clear();
-        if needed > 0 {
-            let batch = self.dev.batch.as_mut().ok_or(XfsError::InvalidLogRecord)?;
-            let off = first as u64 * BS as u64;
-            if blocks == bytes.len().div_ceil(BS) {
-                batch.stage_rt(off, bytes)?;
-            } else {
-                // Zero every allocated block past EOF before publishing it.
-                let mut padded = alloc::vec![0;blocks*BS];
-                padded[..bytes.len()].copy_from_slice(bytes);
-                batch.stage_rt(off, &padded)?;
-            }
-            di.dfork.extend_from_slice(
-                &Extent {
-                    state: ExtentState::Normal,
-                    start_off: 0,
-                    start_block: first as u64,
-                    block_count: blocks as u32,
-                }
-                .encode()?,
-            );
-        }
+        self.stage_rt_extent(&mut di, first, bytes, g.width, blocks)?;
         self.write_inode(&di)?;
         self.log_txn(di.ino, b"rt")?;
         Ok(di.ino)
     }
 
+    fn stage_rt_extent(
+        &mut self,
+        di: &mut RawDinode,
+        first: usize,
+        bytes: &[u8],
+        width: usize,
+        blocks: usize,
+    ) -> Result<()> {
+        di.realtime = true;
+        di.size = bytes.len() as u64;
+        di.nblocks = blocks as u64;
+        di.nextents = u32::from(blocks > 0);
+        di.dfork.clear();
+        if blocks == 0 {
+            return Ok(());
+        }
+        let batch = self.dev.batch.as_mut().ok_or(XfsError::InvalidLogRecord)?;
+        batch.stage_rt(first as u64 * BS as u64, bytes, width * BS)?;
+        let extent = Extent {
+            state: ExtentState::Normal,
+            start_off: 0,
+            start_block: first as u64,
+            block_count: blocks as u32,
+        };
+        di.dfork.extend_from_slice(&extent.encode()?);
+        Ok(())
+    }
+
     fn account_rt_files(&self, g: Geometry, bitmap: &mut [u8]) -> Result<()> {
         for ag in &self.ags {
-            let base = u64::from(ag.seqno) << (self.agblklog + self.inopblog);
-            for chunk in &ag.inobt_recs {
-                for bit in 0..64 {
-                    if chunk.free_bitmap & (1 << bit) != 0 {
-                        continue;
-                    }
-                    let di = self.read_inode(base + u64::from(chunk.startino + bit))?;
+            for &chunk in &ag.inobt_recs {
+                for inode in self.chunk_inodes(ag, chunk) {
+                    let di = inode?;
                     if di.realtime {
                         g.release(bitmap, &self.load_data_extents(&di)?)?;
                     }
@@ -272,18 +291,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     pub(super) fn check_realtime_bitmap(&self) -> Result<()> {
-        if self.dev.inner.realtime().is_none() {
+        let Some(g) = self.rt_geometry()? else {
             return Ok(());
-        }
-        self.check_rt_geometry()?;
-        let g = Geometry::parse(&self.sb_raw)?;
-        let mut bitmap = self.rt_meta(64, g.total.div_ceil(BITS) * BS)?.bytes;
-        let scan = scan_bitmap(&bitmap, g.total, 0);
-        if scan.free as u64 != read_be_u64(&self.sb_raw, 152)
-            || self.rt_meta(72, scan.summary.len())?.bytes != scan.summary
-        {
-            return Err(XfsError::ConservationViolation);
-        }
+        };
+        let mut bitmap = self.rt_allocation(g, 0)?.bitmap.bytes;
         self.account_rt_files(g, &mut bitmap)?;
         if (0..g.total).any(|i| bitmap[i / 8] & (1 << (i % 8)) == 0) {
             return Err(XfsError::ConservationViolation);

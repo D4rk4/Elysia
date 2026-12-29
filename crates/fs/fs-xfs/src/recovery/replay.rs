@@ -159,26 +159,14 @@ pub(super) fn recover<R: BlockRead>(
         return Err(refuse());
     }
     let transactions = assemble(&records)?;
-    let mut items = Vec::with_capacity(transactions.len());
-    for t in &transactions {
-        items.push(parse_items(t)?);
-    }
+    let items = transactions
+        .iter()
+        .map(parse_items)
+        .collect::<Result<Vec<_>>>()?;
     if unfinished_mapping_intent(&items) {
         return Err(refuse());
     }
-    let mut replay = Replay::new(reader, sb);
-    replay.count_cancels(&items);
-    for (t, its) in transactions.iter().zip(&items) {
-        // Cancels apply after the rest of their transaction, as Linux orders a
-        // transaction's buffers.
-        for item in its.iter().filter(|i| !i.is_cancel()) {
-            replay.apply(item, t.start_lsn)?;
-        }
-        for item in its.iter().filter(|i| i.is_cancel()) {
-            replay.apply(item, t.start_lsn)?;
-        }
-    }
-    Ok(replay.overlay)
+    Replay::new(reader, sb).apply_transactions(&transactions, &items)
 }
 
 const LI_EFI: u16 = 0x1236;
@@ -257,36 +245,37 @@ fn extent_layout(kind: u16, format: &[u8]) -> Result<(usize, usize)> {
     }
 }
 
+fn refcount_action(e: &[u8]) -> Result<Action> {
+    match le32(e, 12) {
+        Some(1) => Ok(Action::Increase),
+        Some(2) => Ok(Action::Decrease),
+        _ => Err(refuse()),
+    }
+}
+
+fn reverse_action(e: &[u8]) -> Result<Action> {
+    let flags = le32(e, 28).ok_or_else(refuse)?;
+    if !(1..=4).contains(&flags) {
+        return Err(refuse());
+    }
+    Ok(Action::Reverse {
+        owner: le64(e, 0).ok_or_else(refuse)?,
+        offset: le64(e, 16).ok_or_else(refuse)?,
+        map: flags <= 2,
+        shared: flags == 2 || flags == 4,
+    })
+}
+
 fn decode_extent(kind: u16, e: &[u8]) -> Result<Pending> {
-    let (b, n, action) = match kind {
-        LI_EFI => (0, 8, Action::Free),
-        LI_CUI => (
-            0,
-            8,
-            match le32(e, 12) {
-                Some(1) => Action::Increase,
-                Some(2) => Action::Decrease,
-                _ => return Err(refuse()),
-            },
-        ),
-        LI_RUI => {
-            let flags = le32(e, 28).ok_or_else(refuse)?;
-            if !(1..=4).contains(&flags) {
-                return Err(refuse());
-            }
-            (
-                8,
-                24,
-                Action::Reverse {
-                    owner: le64(e, 0).ok_or_else(refuse)?,
-                    offset: le64(e, 16).ok_or_else(refuse)?,
-                    map: flags <= 2,
-                    shared: flags == 2 || flags == 4,
-                },
-            )
-        }
-        _ => return Err(refuse()),
-    };
+    match kind {
+        LI_EFI => pending_range(e, 0, 8, Action::Free),
+        LI_CUI => pending_range(e, 0, 8, refcount_action(e)?),
+        LI_RUI => pending_range(e, 8, 24, reverse_action(e)?),
+        _ => Err(refuse()),
+    }
+}
+
+fn pending_range(e: &[u8], b: usize, n: usize, action: Action) -> Result<Pending> {
     let start = le64(e, b).ok_or_else(refuse)?;
     let count = u64::from(le32(e, n).ok_or_else(refuse)?);
     if count == 0 || start.checked_add(count).is_none() {
@@ -299,52 +288,69 @@ fn decode_extent(kind: u16, e: &[u8]) -> Result<Pending> {
     })
 }
 
+type OpenIntents = BTreeMap<(u16, u64), Vec<u8>>;
+
+fn check_done(item: &Item<'_>) -> Result<()> {
+    if item.magic == 0x1237 {
+        extent_layout(LI_EFI, item.format())?;
+    }
+    if matches!(item.magic, 0x1241 | 0x1243)
+        && (item.regions.len() != 1 || item.format().len() != 16)
+    {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+fn track_intent(pending: &mut OpenIntents, item: &Item<'_>) -> Result<()> {
+    match item.magic {
+        LI_BUF | LI_INODE | LI_ICREATE => return Ok(()),
+        0x1236 | 0x1237 | 0x1240..=0x1249 => {}
+        _ => return Err(refuse()),
+    }
+    let id = le64(item.format(), 8).ok_or_else(refuse)?;
+    if item.magic & 1 == 0 {
+        if pending
+            .insert((item.magic, id), item.format().to_vec())
+            .is_some()
+        {
+            return Err(refuse());
+        }
+    } else {
+        check_done(item)?;
+        pending.remove(&(item.magic - 1, id));
+    }
+    Ok(())
+}
+
 pub(super) fn deferred(records: &[Record]) -> Result<Deferred> {
-    let mut pending = BTreeMap::new();
+    let mut pending = OpenIntents::new();
     for transaction in assemble(records)? {
         for item in parse_items(&transaction)? {
-            match item.magic {
-                LI_BUF | LI_INODE | LI_ICREATE => continue,
-                0x1236 | 0x1237 | 0x1240..=0x1249 => {}
-                _ => return Err(refuse()),
-            }
-            let id = le64(item.format(), 8).ok_or_else(refuse)?;
-            if item.magic & 1 == 0 {
-                if pending
-                    .insert((item.magic, id), item.format().to_vec())
-                    .is_some()
-                {
-                    return Err(refuse());
-                }
-            } else {
-                if item.magic == 0x1237 {
-                    extent_layout(LI_EFI, item.format())?;
-                }
-                if matches!(item.magic, 0x1241 | 0x1243)
-                    && (item.regions.len() != 1 || item.format().len() != 16)
-                {
-                    return Err(refuse());
-                }
-                pending.remove(&(item.magic - 1, id));
-            }
+            track_intent(&mut pending, &item)?;
         }
     }
     let mut work = Deferred::default();
     for ((kind, _), format) in pending {
         work.add_intent(kind, &format)?;
     }
+    check_ranges(&mut work.ranges)?;
+    Ok(work)
+}
+
+fn check_ranges(ranges: &mut [Pending]) -> Result<()> {
     // Intersecting updates in the same tree require replay ordering that
     // cannot be inferred from intent IDs. Reject even duplicate frees.
-    work.ranges.sort_unstable_by_key(|r| r.start);
+    ranges.sort_unstable_by_key(|r| r.start);
     let mut ends = [0; 2];
-    for r in &work.ranges {
+    for r in ranges {
         let end = &mut ends[usize::from(matches!(r.action, Action::Reverse { .. }))];
         if r.start < *end {
             return Err(refuse());
         }
         *end = r.start + r.count;
     }
-    Ok(work)
+    Ok(())
 }
 
 /// Whether a bmap or exchange intent has no done item after it. Both carry
@@ -372,6 +378,37 @@ struct Transaction {
     regions: Vec<Vec<u8>>,
 }
 
+struct Operation<'a> {
+    tid: u32,
+    flags: u8,
+    payload: &'a [u8],
+}
+
+impl<'a> Operation<'a> {
+    fn read(body: &mut &'a [u8], record: &Record) -> Result<Option<Self>> {
+        let (header, bytes) = body.split_first_chunk::<OP_HEADER>().ok_or_else(refuse)?;
+        let tid = be::u32_at(header, 0).ok_or_else(refuse)?;
+        let len = be::u32_at(header, 4).ok_or_else(refuse)? as usize;
+        let (payload, rest) = bytes.split_at_checked(len).ok_or_else(refuse)?;
+        *body = rest;
+        let (client, flags) = (header[8], header[9]);
+        if client == XFS_LOG || flags & OP_UNMOUNT != 0 {
+            if !record.is_unmount() {
+                return Err(refuse());
+            }
+            return Ok(None);
+        }
+        if client != XFS_TRANSACTION {
+            return Err(refuse());
+        }
+        Ok(Some(Self {
+            tid,
+            flags,
+            payload,
+        }))
+    }
+}
+
 /// Group operations into transactions by id; keep those whose start and
 /// commit both lie between the tail and the head, in commit order.
 fn assemble(records: &[Record]) -> Result<Vec<Transaction>> {
@@ -379,26 +416,16 @@ fn assemble(records: &[Record]) -> Result<Vec<Transaction>> {
     let mut partial: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut done = Vec::new();
     for record in records {
-        let body = &record.body;
-        let mut at = 0usize;
+        let mut body = record.body.as_slice();
         for _ in 0..record.num_ops {
-            let header = body.get(at..at + OP_HEADER).ok_or_else(refuse)?;
-            let tid = be::u32_at(header, 0).ok_or_else(refuse)?;
-            let len =
-                usize::try_from(be::u32_at(header, 4).ok_or_else(refuse)?).map_err(|_| refuse())?;
-            let (client, flags) = (header[8], header[9]);
-            let end = (at + OP_HEADER).checked_add(len).ok_or_else(refuse)?;
-            let payload = body.get(at + OP_HEADER..end).ok_or_else(refuse)?;
-            at = end;
-            if client == XFS_LOG || flags & OP_UNMOUNT != 0 {
-                if !record.is_unmount() {
-                    return Err(refuse());
-                }
+            let Some(Operation {
+                tid,
+                flags,
+                payload,
+            }) = Operation::read(&mut body, record)?
+            else {
                 continue;
-            }
-            if client != XFS_TRANSACTION {
-                return Err(refuse());
-            }
+            };
             if flags & OP_START != 0 {
                 open.insert(
                     tid,
@@ -464,6 +491,17 @@ impl Item<'_> {
         &self.regions[0]
     }
 
+    fn buffer_regions(&self) -> Result<Vec<(usize, &[u8])>> {
+        let format = self.format();
+        let map_size = le32(format, 16).ok_or_else(refuse)? as usize;
+        let map_end = map_size
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(20))
+            .ok_or_else(refuse)?;
+        let map = format.get(20..map_end).ok_or_else(refuse)?;
+        place_regions(map, &self.regions[1..])
+    }
+
     fn is_cancel(&self) -> bool {
         self.magic == LI_BUF && le16(self.format(), 4).is_some_and(|f| f & BLF_CANCEL != 0)
     }
@@ -472,8 +510,7 @@ impl Item<'_> {
 /// Split a transaction's regions after its header into items. Each item's
 /// first region starts with its magic and its region count.
 fn parse_items(t: &Transaction) -> Result<Vec<Item<'_>>> {
-    let header = t.regions.first().ok_or_else(refuse)?;
-    if le32(header, 0) != Some(TRANS_MAGIC) {
+    if t.regions.first().and_then(|header| le32(header, 0)) != Some(TRANS_MAGIC) {
         return Err(refuse());
     }
     let mut items = Vec::new();
@@ -517,6 +554,25 @@ impl<'r, R: BlockRead> Replay<'r, R> {
             cancels: BTreeMap::new(),
             sectors,
         }
+    }
+
+    fn apply_transactions(
+        mut self,
+        transactions: &[Transaction],
+        items: &[Vec<Item<'_>>],
+    ) -> Result<Overlay> {
+        self.count_cancels(items);
+        for (t, its) in transactions.iter().zip(items) {
+            // Cancels apply after the rest of their transaction, as Linux orders a
+            // transaction's buffers.
+            for item in its.iter().filter(|i| !i.is_cancel()) {
+                self.apply(item, t.start_lsn)?;
+            }
+            for item in its.iter().filter(|i| i.is_cancel()) {
+                self.apply(item, t.start_lsn)?;
+            }
+        }
+        Ok(self.overlay)
     }
 
     fn count_cancels(&mut self, items: &[Vec<Item<'_>>]) {
@@ -577,10 +633,7 @@ impl<'r, R: BlockRead> Replay<'r, R> {
         Ok(start)
     }
 
-    fn apply_buf(&mut self, item: &Item<'_>, lsn: u64) -> Result<()> {
-        let format = item.format();
-        let flags = le16(format, 4).ok_or_else(refuse)?;
-        let key = buf_key(format).ok_or_else(refuse)?;
+    fn skip_buf(&mut self, key: (i64, u32), flags: u16) -> bool {
         if flags & BLF_CANCEL != 0 {
             if let Some(count) = self.cancels.get_mut(&key) {
                 *count -= 1;
@@ -588,23 +641,34 @@ impl<'r, R: BlockRead> Replay<'r, R> {
                     self.cancels.remove(&key);
                 }
             }
-            return Ok(());
+            return true;
         }
-        if self.cancels.contains_key(&key) {
-            return Ok(());
-        }
-        let map_size = le32(format, 16).ok_or_else(refuse)? as usize;
-        let map_end = map_size
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(20))
-            .ok_or_else(refuse)?;
-        let map = format.get(20..map_end).ok_or_else(refuse)?;
-        let regions = place_regions(map, &item.regions[1..])?;
+        self.cancels.contains_key(&key)
+    }
 
-        let mut buf = self.load(key.0, key.1)?;
+    fn apply_buf(&mut self, item: &Item<'_>, lsn: u64) -> Result<()> {
+        let format = item.format();
+        let flags = le16(format, 4).ok_or_else(refuse)?;
+        let key = buf_key(format).ok_or_else(refuse)?;
+        if self.skip_buf(key, flags) {
+            return Ok(());
+        }
+        let regions = item.buffer_regions()?;
+        let buf = self.load(key.0, key.1)?;
         if flags & BLF_INODE_BUF != 0 {
             return self.apply_inode_buf(key.0, buf, &regions);
         }
+        self.apply_metadata(key.0, buf, flags, &regions, lsn)
+    }
+
+    fn apply_metadata(
+        &mut self,
+        daddr: i64,
+        mut buf: Vec<u8>,
+        flags: u16,
+        regions: &[(usize, &[u8])],
+        lsn: u64,
+    ) -> Result<()> {
         // Inode clusters, legacy realtime and quota buffers contain
         // raw words or per-record CRCs, not an XFS metadata header.
         let raw = matches!(flags >> 11, 1..=3 | 8 | 19 | 20);
@@ -615,7 +679,7 @@ impl<'r, R: BlockRead> Replay<'r, R> {
         {
             return Ok(());
         }
-        for &(at, region) in &regions {
+        for &(at, region) in regions {
             let end = at.checked_add(region.len()).ok_or_else(refuse)?;
             buf.get_mut(at..end)
                 .ok_or_else(refuse)?
@@ -629,7 +693,7 @@ impl<'r, R: BlockRead> Replay<'r, R> {
             buf[crc_off..crc_off + 4].copy_from_slice(&sum.to_le_bytes());
         }
         let len = buf.len();
-        self.store(key.0, &buf, 0..len)
+        self.store(daddr, &buf, 0..len)
     }
 
     /// An inode cluster buffer is logged only for unlinked-list changes, so
@@ -660,112 +724,35 @@ impl<'r, R: BlockRead> Replay<'r, R> {
     }
 
     fn apply_inode(&mut self, item: &Item<'_>, lsn: u64) -> Result<()> {
-        let format = item.format();
-        let fields = le32(format, 4).ok_or_else(refuse)?;
-        let blkno = le64(format, 40).ok_or_else(refuse)? as i64;
-        let len = le32(format, 48).ok_or_else(refuse)?;
-        let boff = le32(format, 52).ok_or_else(refuse)? as usize;
-        if fields & ILOG_CORE == 0 {
-            return Err(refuse());
-        }
+        let update = InodeUpdate::decode(item.format())?;
+        let InodeUpdate {
+            blkno, len, boff, ..
+        } = update;
         if self.cancels.contains_key(&(blkno, len)) {
             return Ok(());
         }
-        let regions = &item.regions[1..];
-        let wanted =
-            1 + usize::from(fields & ILOG_DFORK != 0) + usize::from(fields & ILOG_AFORK != 0);
-        if regions.len() != wanted {
+        if item.regions.len() - 1 != update.region_count() {
             return Err(refuse());
         }
-
         let isize = usize::from(self.sb.inodesize);
         let mut cluster = self.load(blkno, len)?;
         let end = boff.checked_add(isize).ok_or_else(refuse)?;
         let inode = cluster.get_mut(boff..end).ok_or_else(refuse)?;
-        if be::u16_at(inode, 0) != Some(DINODE_MAGIC) {
-            return Err(refuse());
-        }
-        if newer_or_same(be::u64_at(inode, DI_LSN), lsn) {
+        if !update.write(inode, item, self.sb.bigtime(), lsn)? {
             return Ok(());
         }
-
-        let core = logged_core(&regions[0], self.sb.bigtime())?;
-        if be::u16_at(&core, 0) != Some(DINODE_MAGIC) {
-            return Err(refuse());
-        }
-        let mut next_unlinked = [0u8; 4];
-        next_unlinked.copy_from_slice(&inode[DI_NEXT_UNLINKED..DI_NEXT_UNLINKED + 4]);
-        inode[..CORE_V3].copy_from_slice(&core);
-        inode[DI_NEXT_UNLINKED..DI_NEXT_UNLINKED + 4].copy_from_slice(&next_unlinked);
-
-        let forkoff = usize::from(inode[DI_FORKOFF]) * 8;
-        if CORE_V3 + forkoff >= isize {
-            return Err(refuse());
-        }
-        let data_size = if forkoff == 0 {
-            isize - CORE_V3
-        } else {
-            forkoff
-        };
-        let mut next = 1;
-        if fields & ILOG_DFORK != 0 {
-            put_fork(
-                &mut inode[CORE_V3..CORE_V3 + data_size],
-                &regions[next],
-                fields & ILOG_DBROOT != 0,
-            )?;
-            next += 1;
-        } else if fields & ILOG_DEV != 0 {
-            let rdev = le32(format, 24).ok_or_else(refuse)?;
-            inode[CORE_V3..CORE_V3 + 4].copy_from_slice(&rdev.to_be_bytes());
-        }
-        if fields & ILOG_AFORK != 0 {
-            if forkoff == 0 {
-                return Err(refuse());
-            }
-            put_fork(
-                &mut inode[CORE_V3 + forkoff..isize],
-                &regions[next],
-                fields & ILOG_ABROOT != 0,
-            )?;
-        }
-        inode[DI_LSN..DI_LSN + 8].copy_from_slice(&lsn.to_be_bytes());
-        let sum = crc::checksum(inode, DI_CRC);
-        inode[DI_CRC..DI_CRC + 4].copy_from_slice(&sum.to_le_bytes());
         self.store(blkno, &cluster, boff..end)
     }
 
     /// Fresh inodes for a newly allocated chunk, as Linux initialises them.
     fn apply_icreate(&mut self, item: &Item<'_>) -> Result<()> {
-        let f = item.format();
-        let field = |off| be::u32_at(f, off).ok_or_else(refuse);
-        let (ag, agbno, count, isize, length, generation) = (
-            field(4)?,
-            field(8)?,
-            field(12)?,
-            field(16)?,
-            field(20)?,
-            field(24)?,
-        );
-        let sb = self.sb;
-        if isize != u32::from(sb.inodesize) || ag >= sb.agcount || agbno >= sb.agblocks {
-            return Err(refuse());
-        }
-        let bb_per_block = sb.blocksize / BBSIZE as u32;
-        let daddr =
-            (u64::from(ag) * u64::from(sb.agblocks) + u64::from(agbno)) * u64::from(bb_per_block);
-        let daddr = i64::try_from(daddr).map_err(|_| refuse())?;
-        let bbs = length.checked_mul(bb_per_block).ok_or_else(refuse)?;
-        if u64::from(count) * u64::from(isize) > u64::from(bbs) * BBSIZE as u64 {
-            return Err(refuse());
-        }
+        let create = InodeChunk::decode(item.format())?;
+        let (daddr, bbs, ino_base) = create.location(self.sb)?;
         // The chunk is no larger than MAX_ITEM_BBS once loaded, so the slot
         // arithmetic below stays small.
         let mut chunk = self.load(daddr, bbs)?;
-        let isize = isize as usize;
-        let count = count as usize;
-        let ino_base = (u64::from(ag) << (u32::from(sb.agblklog) + u32::from(sb.inopblog)))
-            | (u64::from(agbno) << sb.inopblog);
+        let isize = create.isize as usize;
+        let count = create.count as usize;
         let isize_bbs = (isize / BBSIZE).max(1) as i64;
         let mut touched: Option<(usize, usize)> = None;
         for n in 0..count {
@@ -779,21 +766,158 @@ impl<'r, R: BlockRead> Replay<'r, R> {
                 continue;
             }
             let inode = &mut chunk[n * isize..(n + 1) * isize];
-            inode.fill(0);
-            inode[0..2].copy_from_slice(&DINODE_MAGIC.to_be_bytes());
-            inode[4] = 3;
-            inode[DI_GEN..DI_GEN + 4].copy_from_slice(&generation.to_be_bytes());
-            inode[DI_NEXT_UNLINKED..DI_NEXT_UNLINKED + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-            inode[DI_INO..DI_INO + 8].copy_from_slice(&(ino_base + n as u64).to_be_bytes());
-            inode[DI_UUID..DI_UUID + 16].copy_from_slice(&sb.metadata_uuid);
-            let sum = crc::checksum(inode, DI_CRC);
-            inode[DI_CRC..DI_CRC + 4].copy_from_slice(&sum.to_le_bytes());
+            create.initialize(inode, ino_base + n as u64, self.sb);
             touched = Some(touched.map_or((n, n), |(lo, _)| (lo, n)));
         }
         match touched {
             Some((lo, hi)) => self.store(daddr, &chunk, lo * isize..(hi + 1) * isize),
             None => Ok(()),
         }
+    }
+}
+
+struct InodeUpdate {
+    fields: u32,
+    blkno: i64,
+    len: u32,
+    boff: usize,
+}
+
+impl InodeUpdate {
+    fn decode(format: &[u8]) -> Result<Self> {
+        let fields = le32(format, 4).ok_or_else(refuse)?;
+        let blkno = le64(format, 40).ok_or_else(refuse)? as i64;
+        let len = le32(format, 48).ok_or_else(refuse)?;
+        let boff = le32(format, 52).ok_or_else(refuse)? as usize;
+        if fields & ILOG_CORE == 0 {
+            return Err(refuse());
+        }
+        Ok(Self {
+            fields,
+            blkno,
+            len,
+            boff,
+        })
+    }
+
+    fn region_count(&self) -> usize {
+        1 + usize::from(self.fields & ILOG_DFORK != 0) + usize::from(self.fields & ILOG_AFORK != 0)
+    }
+
+    fn write(&self, inode: &mut [u8], item: &Item<'_>, bigtime: bool, lsn: u64) -> Result<bool> {
+        if be::u16_at(inode, 0) != Some(DINODE_MAGIC) {
+            return Err(refuse());
+        }
+        if newer_or_same(be::u64_at(inode, DI_LSN), lsn) {
+            return Ok(false);
+        }
+
+        let core = logged_core(&item.regions[1], bigtime)?;
+        let mut next_unlinked = [0u8; 4];
+        next_unlinked.copy_from_slice(&inode[DI_NEXT_UNLINKED..DI_NEXT_UNLINKED + 4]);
+        inode[..CORE_V3].copy_from_slice(&core);
+        inode[DI_NEXT_UNLINKED..DI_NEXT_UNLINKED + 4].copy_from_slice(&next_unlinked);
+
+        self.write_forks(inode, item)?;
+        inode[DI_LSN..DI_LSN + 8].copy_from_slice(&lsn.to_be_bytes());
+        let sum = crc::checksum(inode, DI_CRC);
+        inode[DI_CRC..DI_CRC + 4].copy_from_slice(&sum.to_le_bytes());
+        Ok(true)
+    }
+
+    fn write_forks(&self, inode: &mut [u8], item: &Item<'_>) -> Result<()> {
+        let fields = self.fields;
+        let regions = &item.regions[1..];
+        let (data, attr) = inode_forks(inode)?;
+        let mut next = 1;
+        if fields & ILOG_DFORK != 0 {
+            put_fork(data, &regions[next], fields & ILOG_DBROOT != 0)?;
+            next += 1;
+        } else if fields & ILOG_DEV != 0 {
+            let rdev = le32(item.format(), 24).ok_or_else(refuse)?;
+            data[..4].copy_from_slice(&rdev.to_be_bytes());
+        }
+        if fields & ILOG_AFORK != 0 {
+            if attr.is_empty() {
+                return Err(refuse());
+            }
+            put_fork(attr, &regions[next], fields & ILOG_ABROOT != 0)?;
+        }
+        Ok(())
+    }
+}
+
+fn inode_forks(inode: &mut [u8]) -> Result<(&mut [u8], &mut [u8])> {
+    let isize = inode.len();
+    let forkoff = usize::from(inode[DI_FORKOFF]) * 8;
+    if CORE_V3 + forkoff >= isize {
+        return Err(refuse());
+    }
+    let data_size = if forkoff == 0 {
+        isize - CORE_V3
+    } else {
+        forkoff
+    };
+    Ok(inode[CORE_V3..].split_at_mut(data_size))
+}
+
+struct InodeChunk {
+    ag: u32,
+    agbno: u32,
+    count: u32,
+    isize: u32,
+    length: u32,
+    generation: u32,
+}
+
+impl InodeChunk {
+    fn decode(f: &[u8]) -> Result<Self> {
+        let field = |off| be::u32_at(f, off).ok_or_else(refuse);
+        Ok(Self {
+            ag: field(4)?,
+            agbno: field(8)?,
+            count: field(12)?,
+            isize: field(16)?,
+            length: field(20)?,
+            generation: field(24)?,
+        })
+    }
+
+    fn location(&self, sb: &Superblock) -> Result<(i64, u32, u64)> {
+        let Self {
+            ag,
+            agbno,
+            count,
+            isize,
+            length,
+            ..
+        } = *self;
+        if isize != u32::from(sb.inodesize) || ag >= sb.agcount || agbno >= sb.agblocks {
+            return Err(refuse());
+        }
+        let bb_per_block = sb.blocksize / BBSIZE as u32;
+        let daddr =
+            (u64::from(ag) * u64::from(sb.agblocks) + u64::from(agbno)) * u64::from(bb_per_block);
+        let daddr = i64::try_from(daddr).map_err(|_| refuse())?;
+        let bbs = length.checked_mul(bb_per_block).ok_or_else(refuse)?;
+        if u64::from(count) * u64::from(isize) > u64::from(bbs) * BBSIZE as u64 {
+            return Err(refuse());
+        }
+        let ino_base = (u64::from(ag) << (u32::from(sb.agblklog) + u32::from(sb.inopblog)))
+            | (u64::from(agbno) << sb.inopblog);
+        Ok((daddr, bbs, ino_base))
+    }
+
+    fn initialize(&self, inode: &mut [u8], ino: u64, sb: &Superblock) {
+        inode.fill(0);
+        inode[0..2].copy_from_slice(&DINODE_MAGIC.to_be_bytes());
+        inode[4] = 3;
+        inode[DI_GEN..DI_GEN + 4].copy_from_slice(&self.generation.to_be_bytes());
+        inode[DI_NEXT_UNLINKED..DI_NEXT_UNLINKED + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        inode[DI_INO..DI_INO + 8].copy_from_slice(&ino.to_be_bytes());
+        inode[DI_UUID..DI_UUID + 16].copy_from_slice(&sb.metadata_uuid);
+        let sum = crc::checksum(inode, DI_CRC);
+        inode[DI_CRC..DI_CRC + 4].copy_from_slice(&sum.to_le_bytes());
     }
 }
 
@@ -807,20 +931,15 @@ fn buf_key(format: &[u8]) -> Option<(i64, u32)> {
 /// dirty chunks is usually one region, but one split across a page boundary
 /// arrives as several.
 fn place_regions<'a>(map: &[u8], data: &'a [Vec<u8>]) -> Result<Vec<(usize, &'a [u8])>> {
-    let dirty = |chunk: usize| {
-        map.get(chunk / 32 * 4..chunk / 32 * 4 + 4)
-            .is_some_and(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) >> (chunk % 32) & 1 == 1)
-    };
+    let dirty =
+        |chunk: usize| le32(map, chunk / 32 * 4).is_some_and(|word| word >> (chunk % 32) & 1 == 1);
     let chunks = map.len() / 4 * 32;
     let mut placed = Vec::with_capacity(data.len());
     let mut chunk = 0;
     for region in data {
-        while chunk < chunks && !dirty(chunk) {
-            chunk += 1;
-        }
-        if chunk >= chunks
-            || region.is_empty()
-            || region.len() % BLF_CHUNK != 0
+        chunk = (chunk..chunks).find(|&n| dirty(n)).ok_or_else(refuse)?;
+        if region.is_empty()
+            || !region.len().is_multiple_of(BLF_CHUNK)
             || !(chunk..chunk + region.len() / BLF_CHUNK).all(dirty)
         {
             return Err(refuse());
@@ -841,33 +960,38 @@ fn newer_or_same(stored: Option<u64>, lsn: u64) -> bool {
     matches!(stored, Some(s) if s != 0 && s != u64::MAX && s >= lsn)
 }
 
+/// The superblock and allocation group headers each have a fixed layout.
+fn allocation_offsets(magic: &[u8; 4]) -> Option<(usize, usize)> {
+    match magic {
+        b"XFSB" => Some((240, 224)),
+        b"XAGF" => Some((208, 216)),
+        b"XAGI" => Some((320, 312)),
+        b"XAFL" => Some((24, 32)),
+        _ => None,
+    }
+}
+
 /// Where a v5 metadata block keeps its LSN and its CRC, by its magic.
 fn lsn_crc_offsets(block: &[u8]) -> Option<(usize, usize)> {
-    let found = match be::u32_at(block, 0)? {
-        // superblock, AGF, AGI, AGFL
-        0x5846_5342 => (240, 224),
-        0x5841_4746 => (208, 216),
-        0x5841_4749 => (320, 312),
-        0x5841_464C => (24, 32),
-        // short-format btree blocks: bno, cnt, inobt, finobt, rmapbt, refcountbt
-        0x4142_3342 | 0x4142_3343 | 0x4941_4233 | 0x4649_4233 | 0x524D_4233 | 0x5233_4643 => {
-            (24, 52)
-        }
-        // long-format bmbt
-        0x424D_4133 => (32, 64),
-        // dir3 block, data, free
-        0x5844_4233 | 0x5844_4433 | 0x5844_4633 => (16, 4),
-        // remote symlink
-        0x5853_4C4D => (48, 12),
-        // realtime bitmap and summary
-        0x424D_505A | 0x5355_4D59 => (24, 4),
-        // dir3 leaf, leafn, da3 node, attr3 leaf: a 16-bit magic at offset 8
-        _ => match be::u16_at(block, 8)? {
-            0x3DF1 | 0x3DFF | 0x3EBE | 0x3BEE => (24, 12),
-            _ => return None,
+    let magic = block.first_chunk::<4>()?;
+    let (lsn, crc) = allocation_offsets(magic).or_else(|| metadata_offsets(magic, block))?;
+    (lsn + 8 <= block.len() && crc + 4 <= block.len()).then_some((lsn, crc))
+}
+
+fn metadata_offsets(magic: &[u8; 4], block: &[u8]) -> Option<(usize, usize)> {
+    match magic {
+        // Short-format and long-format btree blocks.
+        b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"RMB3" | b"R3FC" => Some((24, 52)),
+        b"BMA3" => Some((32, 64)),
+        b"XDB3" | b"XDD3" | b"XDF3" => Some((16, 4)),
+        b"XSLM" => Some((48, 12)),
+        b"BMPZ" | b"SUMY" => Some((24, 4)),
+        // Directory leaves, DA nodes and attribute leaves use a 16-bit magic.
+        _ => match be::u16_at(block, 8) {
+            Some(0x3DF1 | 0x3DFF | 0x3EBE | 0x3BEE) => Some((24, 12)),
+            _ => None,
         },
-    };
-    (found.0 + 8 <= block.len() && found.1 + 4 <= block.len()).then_some(found)
+    }
 }
 
 /// The on-disk v3 inode core from the logged one, which has the same layout
@@ -875,8 +999,7 @@ fn lsn_crc_offsets(block: &[u8]) -> Option<(usize, usize)> {
 fn logged_core(logged: &[u8], bigtime: bool) -> Result<[u8; CORE_V3]> {
     // (offset, width) of every multi-byte field; single bytes, the padding at
     // 132 and the UUID at 160 copy as they are, and the timestamps follow.
-    const FIELDS: [(usize, usize); 25] = [
-        (0, 2),
+    const FIELDS: [(usize, usize); 24] = [
         (2, 2),
         (6, 2),
         (8, 4),
@@ -904,6 +1027,10 @@ fn logged_core(logged: &[u8], bigtime: bool) -> Result<[u8; CORE_V3]> {
     ];
     let mut core = [0u8; CORE_V3];
     core.copy_from_slice(logged.get(..CORE_V3).ok_or_else(refuse)?);
+    if core[..2] != DINODE_MAGIC.to_le_bytes() {
+        return Err(refuse());
+    }
+    core[..2].copy_from_slice(&DINODE_MAGIC.to_be_bytes());
     for (off, width) in FIELDS {
         core[off..off + width].reverse();
     }
@@ -990,6 +1117,8 @@ mod tests {
     #[test]
     fn logged_timestamps_without_bigtime_are_two_words() {
         let mut logged = [0u8; CORE_V3];
+        assert!(logged_core(&logged, false).is_err());
+        logged[..2].copy_from_slice(&DINODE_MAGIC.to_le_bytes());
         logged[32..36].copy_from_slice(&0x1122_3344u32.to_le_bytes());
         logged[36..40].copy_from_slice(&0x5566_7788u32.to_le_bytes());
         let core = logged_core(&logged, false).unwrap();
@@ -1126,13 +1255,83 @@ mod tests {
 
     #[test]
     fn stamp_offsets_by_block_type() {
-        let mut agf = vec![0u8; 512];
-        agf[0..4].copy_from_slice(b"XAGF");
-        assert_eq!(lsn_crc_offsets(&agf), Some((208, 216)));
-        let mut leaf = vec![0u8; 4096];
-        leaf[8..10].copy_from_slice(&0x3DF1u16.to_be_bytes());
-        assert_eq!(lsn_crc_offsets(&leaf), Some((24, 12)));
-        assert_eq!(lsn_crc_offsets(&[0u8; 512]), None);
+        let mut block = [0; 512];
+        for (magic, lsn, crc) in [
+            (b"XFSB", 240, 224),
+            (b"XAGF", 208, 216),
+            (b"XAGI", 320, 312),
+            (b"XAFL", 24, 32),
+            (b"AB3B", 24, 52),
+            (b"AB3C", 24, 52),
+            (b"IAB3", 24, 52),
+            (b"FIB3", 24, 52),
+            (b"RMB3", 24, 52),
+            (b"R3FC", 24, 52),
+            (b"BMA3", 32, 64),
+            (b"XDB3", 16, 4),
+            (b"XDD3", 16, 4),
+            (b"XDF3", 16, 4),
+            (b"XSLM", 48, 12),
+            (b"BMPZ", 24, 4),
+            (b"SUMY", 24, 4),
+        ] {
+            block[..4].copy_from_slice(magic);
+            let end = (lsn + 8).max(crc + 4);
+            assert_eq!(lsn_crc_offsets(&block[..end]), Some((lsn, crc)));
+            assert_eq!(lsn_crc_offsets(&block[..end - 1]), None);
+        }
+        block.fill(0);
+        assert_eq!(lsn_crc_offsets(&block), None);
+        for magic in [0x3df1u16, 0x3dff, 0x3ebe, 0x3bee] {
+            block[8..10].copy_from_slice(&magic.to_be_bytes());
+            assert_eq!(lsn_crc_offsets(&block), Some((24, 12)));
+        }
+        // A 32-bit block magic takes precedence over an incidental DA magic.
+        block[..4].copy_from_slice(b"XAGI");
+        assert_eq!(lsn_crc_offsets(&block), Some((320, 312)));
+    }
+
+    #[test]
+    fn reverse_mapping_actions_decode_owner_offset_and_sharing() {
+        let mut data = [0; 32];
+        data[..8].copy_from_slice(&65u64.to_le_bytes());
+        data[8..16].copy_from_slice(&300u64.to_le_bytes());
+        data[16..24].copy_from_slice(&20u64.to_le_bytes());
+        data[24..28].copy_from_slice(&7u32.to_le_bytes());
+        for (flags, map, shared) in [
+            (1, true, false),
+            (2, true, true),
+            (3, false, false),
+            (4, false, true),
+        ] {
+            data[28] = flags;
+            let pending = decode_extent(LI_RUI, &data).unwrap();
+            assert_eq!((pending.start, pending.count), (300, 7));
+            assert!(
+                pending.action
+                    == Action::Reverse {
+                        owner: 65,
+                        offset: 20,
+                        map,
+                        shared
+                    }
+            );
+        }
+        for flags in [0, 5] {
+            data[28] = flags;
+            assert!(decode_extent(LI_RUI, &data).is_err());
+        }
+    }
+
+    #[test]
+    fn dirty_regions_cannot_span_holes_or_leave_unconsumed_bits() {
+        let data = [vec![1; 256]];
+        assert!(place_regions(&5u32.to_le_bytes(), &data).is_err());
+        assert!(place_regions(&7u32.to_le_bytes(), &data).is_err());
+        let map = [0, 0, 0, 128, 1, 0, 0, 0];
+        let placed = place_regions(&map, &data).unwrap();
+        assert_eq!(placed[0].0, 31 * 128);
+        assert_eq!(placed[0].1, data[0]);
     }
 
     #[test]
@@ -1141,5 +1340,181 @@ mod tests {
         assert!(!newer_or_same(Some(u64::MAX), 5));
         assert!(newer_or_same(Some(5), 5));
         assert!(!newer_or_same(Some(4), 5));
+    }
+    #[test]
+    fn initialized_cluster_skips_cancelled_slots_and_replays_both_forks() {
+        let sb = Superblock::for_log_tests(1, 8);
+        let mut dev = &crate::block_dev::MemBlockDevice::new(8192);
+        let mut replay = Replay::new(&mut dev, &sb);
+        let mut create = vec![0; 28];
+        for (off, field) in [(8, 1u32), (12, 3), (16, 512), (20, 1), (24, 42)] {
+            create[off..off + 4].copy_from_slice(&field.to_be_bytes());
+        }
+        replay.cancels.insert((8, 1), 1);
+        replay
+            .apply_icreate(&Item {
+                magic: LI_ICREATE,
+                regions: &[create],
+            })
+            .unwrap();
+        assert_eq!(replay.overlay.len(), 2);
+        let buf = replay.load(8, 3).unwrap();
+        assert!(buf[..512].iter().all(|&b| b == 0));
+        for n in [1, 2] {
+            let inode = &buf[n * 512..(n + 1) * 512];
+            assert_eq!(be::u32_at(inode, DI_GEN), Some(42));
+            assert_eq!(be::u64_at(inode, DI_INO), Some(8 + n as u64));
+            assert!(crate::crc32c::xfs_check_crc(inode, DI_CRC));
+        }
+
+        let mut format = vec![0; 56];
+        format[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DDATA | ILOG_ADATA).to_le_bytes());
+        format[40] = 8;
+        format[48] = 3;
+        format[52..56].copy_from_slice(&512u32.to_le_bytes());
+        let mut core = vec![0; CORE_V3];
+        core[..2].copy_from_slice(&DINODE_MAGIC.to_le_bytes());
+        core[DI_FORKOFF] = 4;
+        let mut regions = [format, core, b"data".to_vec(), b"attr".to_vec()];
+        let change = Item {
+            magic: LI_INODE,
+            regions: &regions,
+        };
+        replay.apply_inode(&change, 7).unwrap();
+        let inode = replay.load(9, 1).unwrap();
+        assert_eq!(&inode[176..180], b"data");
+        assert_eq!(&inode[208..212], b"attr");
+        assert_eq!(be::u64_at(&inode, DI_LSN), Some(7));
+        assert_eq!(be::u32_at(&inode, DI_NEXT_UNLINKED), Some(u32::MAX));
+        assert!(crate::crc32c::xfs_check_crc(&inode, DI_CRC));
+        regions[1][DI_FORKOFF] = 0;
+        let bad = Item {
+            magic: LI_INODE,
+            regions: &regions,
+        };
+        replay.apply_inode(&bad, 6).unwrap();
+        assert_eq!(replay.apply_inode(&bad, 8), Err(refuse()));
+        assert_eq!(replay.load(9, 1).unwrap(), inode);
+    }
+
+    #[test]
+    fn buffer_cancels_precede_reuse_and_new_metadata_gets_its_own_stamp() {
+        let sb = Superblock::for_log_tests(1, 8);
+        let mut dev = &crate::block_dev::MemBlockDevice::new(4096);
+        let mut replay = Replay::new(&mut dev, &sb);
+        let mut format = vec![0; 24];
+        format[6] = 1;
+        format[8] = 3;
+        format[16] = 1;
+        format[20] = 1;
+        let mut cancel = format.clone();
+        cancel[4] = 2;
+        let mut data = vec![0; 128];
+        data[..4].copy_from_slice(b"XAGF");
+        let regions = [format, data];
+        let write = Item {
+            magic: LI_BUF,
+            regions: &regions,
+        };
+        replay.cancels.insert((3, 1), 1);
+        replay.apply_buf(&write, 5).unwrap();
+        assert_eq!(replay.overlay.len(), 0);
+        replay
+            .apply_buf(
+                &Item {
+                    magic: LI_BUF,
+                    regions: &[cancel],
+                },
+                6,
+            )
+            .unwrap();
+        replay.apply_buf(&write, 9).unwrap();
+        replay.apply_buf(&write, 7).unwrap();
+        let block = replay.load(3, 1).unwrap();
+        assert_eq!(&block[..4], b"XAGF");
+        assert_eq!(be::u64_at(&block, 208), Some(9));
+        assert!(crate::crc32c::xfs_check_crc(&block, 216));
+    }
+    #[test]
+    fn inode_cluster_buffer_only_updates_unlinked_word_and_checksum() {
+        let sb = Superblock::for_log_tests(1, 8);
+        let mut disk = vec![0x55; 512];
+        disk[..2].copy_from_slice(b"IN");
+        let mut dev = &crate::block_dev::MemBlockDevice::from_vec(disk);
+        let mut replay = Replay::new(&mut dev, &sb);
+        let mut format = vec![0; 24];
+        format[4] = 1;
+        format[6] = 1;
+        format[16] = 1;
+        format[20] = 5; // First and third chunks, only one contains di_next_unlinked.
+        let mut change = vec![0xff; 128];
+        change[96..100].copy_from_slice(&67u32.to_be_bytes());
+        let regions = [format, change, vec![0; 128]];
+        replay
+            .apply(
+                &Item {
+                    magic: LI_BUF,
+                    regions: &regions,
+                },
+                11,
+            )
+            .unwrap();
+        let inode = replay.load(0, 1).unwrap();
+        assert_eq!(&inode[..2], b"IN");
+        assert!(inode[2..96].iter().chain(&inode[104..]).all(|&b| b == 0x55));
+        assert_eq!(be::u32_at(&inode, DI_NEXT_UNLINKED), Some(67));
+        assert!(crate::crc32c::xfs_check_crc(&inode, DI_CRC));
+    }
+
+    #[test]
+    fn device_number_uses_the_log_format_without_an_extra_fork_region() {
+        let sb = Superblock::for_log_tests(1, 8);
+        let mut disk = vec![0; 512];
+        disk[..2].copy_from_slice(b"IN");
+        let mut dev = &crate::block_dev::MemBlockDevice::from_vec(disk);
+        let mut replay = Replay::new(&mut dev, &sb);
+        let mut format = vec![0; 56];
+        format[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DEV).to_le_bytes());
+        format[24..28].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        format[48] = 1;
+        let mut core = vec![0; CORE_V3];
+        core[..2].copy_from_slice(&DINODE_MAGIC.to_le_bytes());
+        let mut regions = [format, core];
+        replay
+            .apply(
+                &Item {
+                    magic: LI_INODE,
+                    regions: &regions,
+                },
+                9,
+            )
+            .unwrap();
+        let inode = replay.load(0, 1).unwrap();
+        assert_eq!(&inode[176..180], &[1, 2, 3, 4]);
+        assert!(crate::crc32c::xfs_check_crc(&inode, DI_CRC));
+
+        regions[1][DI_FORKOFF] = 42;
+        assert_eq!(
+            replay.apply(
+                &Item {
+                    magic: LI_INODE,
+                    regions: &regions
+                },
+                10
+            ),
+            Err(refuse())
+        );
+        regions[0][4] = 0;
+        assert_eq!(
+            replay.apply(
+                &Item {
+                    magic: LI_INODE,
+                    regions: &regions
+                },
+                10
+            ),
+            Err(refuse())
+        );
+        assert_eq!(replay.load(0, 1).unwrap(), inode);
     }
 }

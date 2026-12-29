@@ -13,6 +13,44 @@ fn pointers(buf: &mut [u8], children: &[(u64, u64)]) {
     }
 }
 
+enum MapLevel<'a> {
+    Leaves(&'a [Extent]),
+    Branches(u16, &'a [(u64, u64)]),
+}
+
+impl MapLevel<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Leaves(extents) => extents.len(),
+            Self::Branches(_, children) => children.len(),
+        }
+    }
+
+    fn encode(
+        &self,
+        range: core::ops::Range<usize>,
+        offset: u64,
+        uuid: [u8; 16],
+        ino: u64,
+    ) -> Result<(u64, Vec<u8>)> {
+        let leaf = |records: &[Extent]| encode_bmbt_leaf(BS, offset / 512, 0, uuid, ino, records);
+        match self {
+            Self::Leaves(extents) => {
+                let part = &extents[range];
+                Ok((part[0].start_off, leaf(part)?))
+            }
+            Self::Branches(level, children) => {
+                let part = &children[range];
+                let mut buf = leaf(&[])?;
+                buf[4..6].copy_from_slice(&level.to_be_bytes());
+                buf[6..8].copy_from_slice(&(part.len() as u16).to_be_bytes());
+                pointers(&mut buf[72..], part);
+                Ok((part[0].0, buf))
+            }
+        }
+    }
+}
+
 impl<D: XfsBlockDevice> DiskXfs<D> {
     pub(super) fn map_blocks(&self, di: &RawDinode) -> Result<Vec<u64>> {
         if di.format != 3 {
@@ -31,7 +69,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     pub(super) fn drop_maps(&mut self, di: &RawDinode) -> Result<()> {
-        for block in self.map_blocks(di)? {
+        self.release_metadata_blocks(self.map_blocks(di)?)
+    }
+
+    fn release_metadata_blocks(&mut self, blocks: impl IntoIterator<Item = u64>) -> Result<()> {
+        for block in blocks {
             self.free_blocks_fsbno(block, 1)?;
         }
         Ok(())
@@ -41,83 +83,101 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         fsbno_to_byte(block, self.agblklog, self.sb.agblocks, BS as u64)
     }
 
+    fn map_level_blocks(
+        &mut self,
+        preferred: usize,
+        available: &mut Vec<u64>,
+        n: usize,
+    ) -> Result<Vec<u64>> {
+        let mut blocks = Vec::with_capacity(n);
+        for _ in 0..n {
+            blocks.push(match available.pop() {
+                Some(b) => b,
+                None => self.alloc_blocks_any_ag(preferred, 1)?.0,
+            });
+        }
+        Ok(blocks)
+    }
+
+    fn write_map_level(
+        &mut self,
+        ino: u64,
+        level: MapLevel<'_>,
+        blocks: &[u64],
+    ) -> Result<Vec<(u64, u64)>> {
+        let n = blocks.len();
+        let count = level.len();
+        let mut next = Vec::with_capacity(n);
+        for (i, &block) in blocks.iter().enumerate() {
+            let range = count * i / n..count * (i + 1) / n;
+            let off = self.media_offset(block)?;
+            let (key, mut buf) = level.encode(range, off, self.meta_uuid, ino)?;
+            if i > 0 {
+                buf[8..16].copy_from_slice(&blocks[i - 1].to_be_bytes());
+            }
+            if i + 1 < n {
+                buf[16..24].copy_from_slice(&blocks[i + 1].to_be_bytes());
+            }
+            xfs_write_crc(&mut buf, 64);
+            self.dev.write_bytes(off, &buf)?;
+            next.push((key, block));
+        }
+        Ok(next)
+    }
+
+    fn build_map_tree(
+        &mut self,
+        di: &mut RawDinode,
+        exts: &[Extent],
+        size: usize,
+        available: &mut Vec<u64>,
+    ) -> Result<u64> {
+        let capacity = size.saturating_sub(4) / 16;
+        if capacity == 0 {
+            return Err(XfsError::NoSpace);
+        }
+        let preferred = self.ino_to_ag(di.ino)?;
+        let mut allocated = 0;
+        let mut children = Vec::new();
+        for level in 0..crate::btree::XFS_BTREE_MAXLEVELS - 1 {
+            let records = if level == 0 {
+                MapLevel::Leaves(exts)
+            } else {
+                MapLevel::Branches(level, &children)
+            };
+            let n = records.len().div_ceil(SLOTS);
+            if n > 4096 {
+                return Err(XfsError::NoSpace);
+            }
+            let blocks = self.map_level_blocks(preferred, available, n)?;
+            children = self.write_map_level(di.ino, records, &blocks)?;
+            allocated += n as u64;
+            if n <= capacity {
+                di.format = 3;
+                di.dfork = alloc::vec![0;size];
+                di.dfork[..2].copy_from_slice(&(level + 1).to_be_bytes());
+                di.dfork[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+                pointers(&mut di.dfork[4..], &children);
+                return Ok(allocated);
+            }
+        }
+        Err(XfsError::NoSpace)
+    }
+
     pub(super) fn rebuild_maps(&mut self, di: &mut RawDinode, exts: &[Extent]) -> Result<()> {
         let mut available = self.map_blocks(di)?;
         let size = di.max_dfork_len(512);
-        let capacity = size.saturating_sub(4) / 16;
-        let mut allocated = 0;
-        if exts.len() <= size / 16 {
+        let allocated = if exts.len() <= size / 16 {
             di.format = 2;
             di.dfork.clear();
             for e in exts {
                 di.dfork.extend_from_slice(&e.encode()?);
             }
+            0
         } else {
-            if capacity == 0 {
-                return Err(XfsError::NoSpace);
-            }
-            let preferred = self.ino_to_ag(di.ino)?;
-            let mut level = 0u16;
-            let mut children = Vec::<(u64, u64)>::new();
-            loop {
-                let count = if level == 0 {
-                    exts.len()
-                } else {
-                    children.len()
-                };
-                let n = count.div_ceil(SLOTS);
-                if n > 4096 || level >= crate::btree::XFS_BTREE_MAXLEVELS - 1 {
-                    return Err(XfsError::NoSpace);
-                }
-                let mut blocks = Vec::with_capacity(n);
-                for _ in 0..n {
-                    blocks.push(match available.pop() {
-                        Some(b) => b,
-                        None => self.alloc_blocks_any_ag(preferred, 1)?.0,
-                    });
-                }
-                let mut next = Vec::with_capacity(n);
-                for (i, &block) in blocks.iter().enumerate() {
-                    let lo = count * i / n;
-                    let hi = count * (i + 1) / n;
-                    let off = self.media_offset(block)?;
-                    let records = if level == 0 { &exts[lo..hi] } else { &[] };
-                    let mut buf =
-                        encode_bmbt_leaf(BS, off / 512, 0, self.meta_uuid, di.ino, records)?;
-                    let key = if level == 0 {
-                        exts[lo].start_off
-                    } else {
-                        buf[4..6].copy_from_slice(&level.to_be_bytes());
-                        buf[6..8].copy_from_slice(&((hi - lo) as u16).to_be_bytes());
-                        pointers(&mut buf[72..], &children[lo..hi]);
-                        children[lo].0
-                    };
-                    if i > 0 {
-                        buf[8..16].copy_from_slice(&blocks[i - 1].to_be_bytes());
-                    }
-                    if i + 1 < n {
-                        buf[16..24].copy_from_slice(&blocks[i + 1].to_be_bytes());
-                    }
-                    xfs_write_crc(&mut buf, 64);
-                    self.dev.write_bytes(off, &buf)?;
-                    allocated += 1;
-                    next.push((key, block));
-                }
-                level += 1;
-                children = next;
-                if n <= capacity {
-                    break;
-                }
-            }
-            di.format = 3;
-            di.dfork = alloc::vec![0;size];
-            di.dfork[..2].copy_from_slice(&level.to_be_bytes());
-            di.dfork[2..4].copy_from_slice(&(children.len() as u16).to_be_bytes());
-            pointers(&mut di.dfork[4..], &children);
-        }
-        for block in available {
-            self.free_blocks_fsbno(block, 1)?;
-        }
+            self.build_map_tree(di, exts, size, &mut available)?
+        };
+        self.release_metadata_blocks(available)?;
         di.nextents = u32::try_from(exts.len()).map_err(|_| XfsError::Overflow)?;
         di.nblocks = exts.iter().map(|e| u64::from(e.block_count)).sum::<u64>()
             + allocated
@@ -143,13 +203,31 @@ fn index_block(magic: u16, owner: u64, uuid: [u8; 16], entries: &[(u32, u32)]) -
     b
 }
 
+fn index_page(entries: &[DirEntry], db: u32, index: &mut Vec<(u32, u32)>) -> usize {
+    use crate::dir2::{dir_entry_aligned_len, xfs_da_hashname};
+    let mut offset = 64;
+    let before = index.len();
+    for entry in entries {
+        let size = dir_entry_aligned_len(entry.name.len());
+        if offset + size > BS {
+            break;
+        }
+        index.push((
+            xfs_da_hashname(entry.name.as_bytes()),
+            (db * BS as u32 + offset as u32) / 8,
+        ));
+        offset += size;
+    }
+    index.len() - before
+}
+
 fn directory_layout(
     di: &RawDinode,
     parent: u64,
     entries: &[DirEntry],
     uuid: [u8; 16],
 ) -> Result<Vec<(u32, Vec<u8>)>> {
-    use crate::dir2::{dir_entry_aligned_len, encode_dir3_data_block, xfs_da_hashname};
+    use crate::dir2::encode_dir3_data_block;
     match encode_dir3_block(BS, 0, 0, uuid, di.ino, parent, entries) {
         Ok(block) => return Ok(alloc::vec![(0, block)]),
         Err(XfsError::NoSpace) => (),
@@ -174,20 +252,7 @@ fn directory_layout(
     let mut start = 0;
     while start < all.len() {
         let db = blocks.len() as u32;
-        let mut end = start;
-        let mut offset = 64;
-        for entry in &all[start..] {
-            let size = dir_entry_aligned_len(entry.name.len());
-            if offset + size > BS {
-                break;
-            }
-            index.push((
-                xfs_da_hashname(entry.name.as_bytes()),
-                (db * BS as u32 + offset as u32) / 8,
-            ));
-            offset += size;
-            end += 1;
-        }
+        let end = start + index_page(&all[start..], db, &mut index);
         if end == start || best.len() + 2 > BS - 64 {
             return Err(XfsError::NoSpace);
         }
@@ -197,10 +262,21 @@ fn directory_layout(
         start = end;
     }
     index.sort_unstable();
+    append_index(&mut blocks, &index, &best, di.ino, uuid)?;
+    Ok(blocks)
+}
+
+fn append_index(
+    blocks: &mut Vec<(u32, Vec<u8>)>,
+    index: &[(u32, u32)],
+    best: &[u8],
+    owner: u64,
+    uuid: [u8; 16],
+) -> Result<()> {
     let dbs = blocks.len() as u32;
     if index.len() * 8 + 64 + best.len() + 4 <= BS {
-        let mut leaf = index_block(0x3df1, di.ino, uuid, &index);
-        leaf[BS - 4 - best.len()..BS - 4].copy_from_slice(&best);
+        let mut leaf = index_block(0x3df1, owner, uuid, index);
+        leaf[BS - 4 - best.len()..BS - 4].copy_from_slice(best);
         leaf[BS - 4..].copy_from_slice(&dbs.to_be_bytes());
         blocks.push((LEAF, leaf));
     } else {
@@ -212,7 +288,7 @@ fn directory_layout(
         for i in 0..n {
             let addr = LEAF + 1 + i as u32;
             let chunk = &index[i * index.len() / n..(i + 1) * index.len() / n];
-            let mut leaf = index_block(0x3dff, di.ino, uuid, chunk);
+            let mut leaf = index_block(0x3dff, owner, uuid, chunk);
             if i + 1 < n {
                 leaf[..4].copy_from_slice(&(addr + 1).to_be_bytes());
             }
@@ -222,29 +298,24 @@ fn directory_layout(
             blocks.push((addr, leaf));
             keys.push((chunk[chunk.len() - 1].0, addr));
         }
-        let mut node = index_block(0x3ebe, di.ino, uuid, &keys);
+        let mut node = index_block(0x3ebe, owner, uuid, &keys);
         node[58..60].copy_from_slice(&1u16.to_be_bytes());
         blocks.push((LEAF, node));
         let mut free = alloc::vec![0;BS];
         free[..4].copy_from_slice(b"XDF3");
         free[24..40].copy_from_slice(&uuid);
-        free[40..48].copy_from_slice(&di.ino.to_be_bytes());
+        free[40..48].copy_from_slice(&owner.to_be_bytes());
         free[52..56].copy_from_slice(&dbs.to_be_bytes());
         free[56..60].copy_from_slice(&dbs.to_be_bytes());
-        free[64..64 + best.len()].copy_from_slice(&best);
+        free[64..64 + best.len()].copy_from_slice(best);
         blocks.push((2 * LEAF, free));
         blocks.sort_unstable_by_key(|(n, _)| *n);
     }
-    Ok(blocks)
+    Ok(())
 }
 
 impl<D: XfsBlockDevice> DiskXfs<D> {
-    pub(super) fn rebuild_dir(
-        &mut self,
-        di: &mut RawDinode,
-        parent: u64,
-        entries: &[DirEntry],
-    ) -> Result<()> {
+    fn existing_dir_blocks(&self, di: &RawDinode) -> Result<BTreeMap<u64, u64>> {
         let old = self.load_data_extents(di)?;
         let mut existing = BTreeMap::new();
         for e in old {
@@ -255,41 +326,63 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 existing.insert(e.start_off + i, e.start_block + i);
             }
         }
+        Ok(existing)
+    }
+
+    fn write_dir_block(&mut self, addr: u32, phys: u64, block: &mut [u8]) -> Result<Extent> {
+        let off = self.media_offset(phys)?;
+        if addr < LEAF || addr == 2 * LEAF {
+            block[8..16].copy_from_slice(&(off / 512).to_be_bytes());
+            xfs_write_crc(block, 4);
+        } else {
+            block[16..24].copy_from_slice(&(off / 512).to_be_bytes());
+            xfs_write_crc(block, 12);
+        }
+        self.dev.write_bytes(off, block)?;
+        Ok(Extent {
+            state: ExtentState::Normal,
+            start_off: u64::from(addr),
+            start_block: phys,
+            block_count: 1,
+        })
+    }
+
+    fn map_directory_blocks(
+        &mut self,
+        di: &RawDinode,
+        blocks: Vec<(u32, Vec<u8>)>,
+        existing: &mut BTreeMap<u64, u64>,
+    ) -> Result<Vec<Extent>> {
+        let preferred = self.ino_to_ag(di.ino)?;
         let mut maps = Vec::new();
-        let mut size = 0;
-        for (addr, mut block) in directory_layout(di, parent, entries, self.meta_uuid)? {
-            let logical = u64::from(addr);
-            let phys = match existing.remove(&logical) {
+        for (addr, mut block) in blocks {
+            let phys = match existing.remove(&u64::from(addr)) {
                 Some(v) => v,
-                None => self.alloc_blocks_any_ag(self.ino_to_ag(di.ino)?, 1)?.0,
+                None => self.alloc_blocks_any_ag(preferred, 1)?.0,
             };
-            let off = self.media_offset(phys)?;
-            if addr < LEAF || addr == 2 * LEAF {
-                block[8..16].copy_from_slice(&(off / 512).to_be_bytes());
-                xfs_write_crc(&mut block, 4);
-                if addr < LEAF {
-                    size += BS as u64;
-                }
-            } else {
-                block[16..24].copy_from_slice(&(off / 512).to_be_bytes());
-                xfs_write_crc(&mut block, 12);
-            }
-            self.dev.write_bytes(off, &block)?;
-            insert_or_merge_extent(
-                &mut maps,
-                Extent {
-                    state: ExtentState::Normal,
-                    start_off: logical,
-                    start_block: phys,
-                    block_count: 1,
-                },
-            )?;
+            let extent = self.write_dir_block(addr, phys, &mut block)?;
+            insert_or_merge_extent(&mut maps, extent)?;
         }
-        for (_, phys) in existing {
-            self.free_blocks_fsbno(phys, 1)?;
-        }
+        Ok(maps)
+    }
+
+    pub(super) fn rebuild_dir(
+        &mut self,
+        di: &mut RawDinode,
+        parent: u64,
+        entries: &[DirEntry],
+    ) -> Result<()> {
+        let mut existing = self.existing_dir_blocks(di)?;
+        let blocks = directory_layout(di, parent, entries, self.meta_uuid)?;
+        // The layout is sorted by logical block. Only data blocks count toward i_size.
+        let size = blocks.partition_point(|(addr, _)| *addr < LEAF) as u64 * BS as u64;
+        let maps = self.map_directory_blocks(di, blocks, &mut existing)?;
+        self.release_metadata_blocks(existing.into_values())?;
         self.rebuild_maps(di, &maps)?;
         di.size = size;
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

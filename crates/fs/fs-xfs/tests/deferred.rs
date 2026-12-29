@@ -361,3 +361,30 @@ fn ordinary_map_and_unmap_with_rmapbt() {
         }
     }
 }
+
+#[test]
+fn recovered_reflink_breaks_sharing_on_first_write() {
+    let (mut image, i, block) = sharing(2, 1);
+    record(&mut image, &[cui(block, 1), rui(i + 1, block, 2)]);
+    let mut v = RootVolume::mount(MemBlockDevice::from_vec(image)).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let before = v.view().unwrap().statfs().fdblocks;
+    let clone = v
+        .transaction(|e| e.reflink(i, root, "clone", 0o640))
+        .unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before);
+    assert_eq!(
+        v.transaction(|e| e.reflink(root, root, "bad", 0o640)),
+        Err(fs_xfs::XfsError::InvalidFileType)
+    );
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    v.transaction(|e| e.write(clone, 1, b"u")).unwrap();
+    let v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    let fs = v.view().unwrap();
+    fs.fsck_invariants().unwrap();
+    assert_eq!(fs.read(clone, 0, 5).unwrap(), b"hullo");
+    for id in [i, i + 1] {
+        assert_eq!(fs.read(id, 0, 5).unwrap(), b"hello");
+    }
+    assert_eq!(fs.statfs().fdblocks, before - 1);
+}

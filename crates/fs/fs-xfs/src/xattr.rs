@@ -2,7 +2,7 @@
 
 use crate::XfsError;
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Shortform xattr header size (`totsize: u16, count: u8, pad: u8`).
@@ -63,34 +63,23 @@ pub fn encode_attr_sf(
     attrs: &BTreeMap<String, Vec<u8>>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, XfsError> {
-    if attrs.len() > u8::MAX as usize {
-        return Err(XfsError::NoSpace);
-    }
-    let mut total = XFS_ATTR_SF_HDR_SIZE;
-    for (k, v) in attrs {
-        let (_, bare) = split_xattr_name(k)?;
-        if v.len() > u8::MAX as usize {
-            return Err(XfsError::NoSpace);
-        }
-        total = total
-            .checked_add(3 + bare.len() + v.len())
-            .ok_or(XfsError::Overflow)?;
-    }
-    if total > max_bytes || total > u16::MAX as usize {
-        return Err(XfsError::NoSpace);
-    }
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&(total as u16).to_be_bytes());
-    out.push(attrs.len() as u8);
-    out.push(0u8); // pad
-    for (k, v) in attrs {
-        let (flags, bare) = split_xattr_name(k)?;
-        out.push(bare.len() as u8);
-        out.push(v.len() as u8);
-        out.push(flags);
+    let count = u8::try_from(attrs.len()).map_err(|_| XfsError::NoSpace)?;
+    // Each field is at most 255 bytes and count is an octet. Write each
+    // qualified name once, then fill in the length of the completed fork.
+    let mut out = alloc::vec![0; XFS_ATTR_SF_HDR_SIZE];
+    out[2] = count;
+    for (name, value) in attrs {
+        let (flags, bare) = split_xattr_name(name)?;
+        let len = u8::try_from(value.len()).map_err(|_| XfsError::NoSpace)?;
+        out.extend_from_slice(&[bare.len() as u8, len, flags]);
         out.extend_from_slice(bare.as_bytes());
-        out.extend_from_slice(v);
+        out.extend_from_slice(value);
     }
+    if out.len() > max_bytes {
+        return Err(XfsError::NoSpace);
+    }
+    let total = u16::try_from(out.len()).map_err(|_| XfsError::NoSpace)?;
+    out[..2].copy_from_slice(&total.to_be_bytes());
     Ok(out)
 }
 
@@ -103,35 +92,36 @@ pub fn decode_attr_sf(buf: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, XfsError>
     if buf.is_empty() {
         return Ok(out);
     }
-    if buf.len() < XFS_ATTR_SF_HDR_SIZE {
-        return Err(XfsError::BufferTooShort);
-    }
-    let totsize = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-    let count = buf[2] as usize;
-    if totsize < XFS_ATTR_SF_HDR_SIZE || totsize > buf.len() {
-        return Err(XfsError::BufferTooShort);
-    }
-    let mut off = XFS_ATTR_SF_HDR_SIZE;
-    for _ in 0..count {
-        if off + 3 > totsize {
-            return Err(XfsError::BufferTooShort);
-        }
-        let namelen = buf[off] as usize;
-        let valuelen = buf[off + 1] as usize;
-        let flags = buf[off + 2];
-        off += 3;
-        if namelen == 0 || off + namelen + valuelen > totsize {
-            return Err(XfsError::BufferTooShort);
-        }
-        let bare =
-            core::str::from_utf8(&buf[off..off + namelen]).map_err(|_| XfsError::InvalidName)?;
-        off += namelen;
-        let val = buf[off..off + valuelen].to_vec();
-        off += valuelen;
-        let qualified = format_xattr_name(flags, bare);
-        out.insert(qualified.to_string(), val);
+    let header = buf
+        .first_chunk::<XFS_ATTR_SF_HDR_SIZE>()
+        .ok_or(XfsError::BufferTooShort)?;
+    let total = usize::from(u16::from_be_bytes([header[0], header[1]]));
+    let mut entries = buf
+        .get(XFS_ATTR_SF_HDR_SIZE..total)
+        .ok_or(XfsError::BufferTooShort)?;
+    for _ in 0..header[2] {
+        let (name, value) = decode_attr_entry(&mut entries)?;
+        out.insert(name, value);
     }
     Ok(out)
+}
+
+fn decode_attr_entry(entries: &mut &[u8]) -> Result<(String, Vec<u8>), XfsError> {
+    let (&[name_len, value_len, flags], bytes) = entries
+        .split_first_chunk()
+        .ok_or(XfsError::BufferTooShort)?;
+    if name_len == 0 {
+        return Err(XfsError::BufferTooShort);
+    }
+    let (name, bytes) = bytes
+        .split_at_checked(usize::from(name_len))
+        .ok_or(XfsError::BufferTooShort)?;
+    let (value, rest) = bytes
+        .split_at_checked(usize::from(value_len))
+        .ok_or(XfsError::BufferTooShort)?;
+    let bare = core::str::from_utf8(name).map_err(|_| XfsError::InvalidName)?;
+    *entries = rest;
+    Ok((format_xattr_name(flags, bare), value.to_vec()))
 }
 
 #[cfg(test)]
@@ -148,5 +138,53 @@ mod tests {
         assert_eq!(decoded, attrs);
         assert!(split_xattr_name("invalid.foo").is_err());
         assert!(split_xattr_name("user.").is_err());
+    }
+
+    #[test]
+    fn shortform_lengths_are_bounded_by_the_header() {
+        let empty = BTreeMap::new();
+        assert_eq!(encode_attr_sf(&empty, 4).unwrap(), [0, 4, 0, 0]);
+        assert_eq!(encode_attr_sf(&empty, 3), Err(XfsError::NoSpace));
+        assert_eq!(decode_attr_sf(&[]), Ok(empty));
+        let raw = [0, 9, 1, 0, 1, 1, XFS_ATTR_ROOT, b'a', 42, 0xff];
+        let attrs = BTreeMap::from([(String::from("trusted.a"), alloc::vec![42])]);
+        assert_eq!(encode_attr_sf(&attrs, 9).unwrap(), raw[..9]);
+        assert_eq!(decode_attr_sf(&raw), Ok(attrs));
+        for total in [3, 4, 6, 7, 8, 11] {
+            let mut short = raw;
+            short[1] = total;
+            assert_eq!(decode_attr_sf(&short), Err(XfsError::BufferTooShort));
+        }
+        let mut bad = raw;
+        bad[4] = 0;
+        assert_eq!(decode_attr_sf(&bad), Err(XfsError::BufferTooShort));
+        bad = raw;
+        bad[7] = 0xff;
+        assert_eq!(decode_attr_sf(&bad), Err(XfsError::InvalidName));
+        assert_eq!(decode_attr_sf(&raw[..3]), Err(XfsError::BufferTooShort));
+    }
+
+    #[test]
+    fn shortform_field_and_count_limits() {
+        let mut attrs = BTreeMap::new();
+        let key = alloc::format!("user.{}", "a".repeat(255));
+        attrs.insert(key.clone(), alloc::vec![7; 255]);
+        let raw = encode_attr_sf(&attrs, 517).unwrap();
+        assert_eq!(decode_attr_sf(&raw).unwrap(), attrs);
+        attrs.get_mut(&key).unwrap().push(0);
+        assert_eq!(encode_attr_sf(&attrs, 518), Err(XfsError::NoSpace));
+        attrs.clear();
+        for i in 0..255 {
+            attrs.insert(alloc::format!("user.{i}"), Vec::new());
+        }
+        let raw = encode_attr_sf(&attrs, usize::MAX).unwrap();
+        assert_eq!(decode_attr_sf(&raw).unwrap(), attrs);
+        attrs.insert("user.extra".into(), Vec::new());
+        assert_eq!(encode_attr_sf(&attrs, usize::MAX), Err(XfsError::NoSpace));
+        attrs.remove("user.extra");
+        for value in attrs.values_mut() {
+            value.resize(255, 0);
+        }
+        assert_eq!(encode_attr_sf(&attrs, usize::MAX), Err(XfsError::NoSpace));
     }
 }

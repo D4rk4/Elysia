@@ -101,14 +101,17 @@ impl Log {
 
     /// The cycle a block was written in. A header block keeps its cycle in
     /// `h_cycle`, since word 0 holds the magic (`xlog_get_cycle`).
-    fn cycle<R: BlockRead>(&self, reader: &mut R, blk: u64) -> Result<u32> {
-        let bb = self.read_bb(reader, blk)?;
-        let word0 = be::u32_at(&bb, rec::MAGICNO).unwrap_or(0);
+    fn block_cycle(bb: &[u8; BBSIZE]) -> u32 {
+        let word0 = be::u32_at(bb, rec::MAGICNO).unwrap_or(0);
         if word0 == HEADER_MAGIC {
-            Ok(be::u32_at(&bb, rec::CYCLE).unwrap_or(0))
+            be::u32_at(bb, rec::CYCLE).unwrap_or(0)
         } else {
-            Ok(word0)
+            word0
         }
+    }
+
+    fn cycle<R: BlockRead>(&self, reader: &mut R, blk: u64) -> Result<u32> {
+        Ok(Self::block_cycle(&self.read_bb(reader, blk)?))
     }
 
     fn wrap(&self, blk: u64) -> u64 {
@@ -145,29 +148,25 @@ impl Log {
     /// never written (all zero), which the kernel also treats as clean.
     fn head<R: BlockRead>(&self, reader: &mut R) -> Result<Option<Head>> {
         let last_blk = self.bbnum - 1;
-        let first = self.cycle(reader, 0)?;
+        let first_block = self.read_bb(reader, 0)?;
+        let first = Self::block_cycle(&first_block);
         if first == 0 {
-            if self.read_bb(reader, 0)? != [0; BBSIZE] {
+            if first_block != [0; BBSIZE] {
                 return Err(refuse());
             }
             return Ok(None);
         }
         let last = self.cycle(reader, last_blk)?;
-        let head = if last == 0 {
-            // Never wrapped: the head is the first block still zero.
-            self.cycle_start(reader, 0, last_blk, 0)?
-        } else if first == last {
+        if first == last {
             // The whole log is one cycle, so the head sits at block 0.
-            0
-        } else if last.wrapping_add(1) == first
-            || (last == HEADER_MAGIC - 1 && first == HEADER_MAGIC + 1)
-        {
-            self.cycle_start(reader, 0, last_blk, last)?
-        } else {
-            // Cycles that aren't one pass apart only come from a log in the
-            // middle of being written.
+            return Ok(Some(Head::At(0)));
+        }
+        // On the first pass, the head is the first block still zero. After
+        // wrapping, the previous cycle must immediately precede the current one.
+        if last != 0 && !successive_cycles(last, first) {
             return Ok(Some(Head::Inconsistent));
-        };
+        }
+        let head = self.cycle_start(reader, 0, last_blk, last)?;
         Ok(Some(Head::At(head)))
     }
 
@@ -179,68 +178,14 @@ impl Log {
         blk: u64,
         sb: &Superblock,
     ) -> Result<Option<Record>> {
-        let uuid = &sb.uuid;
         let header = self.read_bb(reader, blk)?;
         let field = |off| be::u32_at(&header, off).unwrap_or(0);
         if field(rec::MAGICNO) != HEADER_MAGIC {
             return Ok(None);
         }
-        let corrupt = Error::InvalidLogRecord;
-        let (version, len, size) = (field(rec::VERSION), field(rec::LEN), field(rec::SIZE));
-        if len == 0
-            || version != VERSION_2
-            || field(rec::CYCLE) == 0
-            || field(rec::LSN) != field(rec::CYCLE)
-            || u64::from(field(rec::LSN + 4)) != blk
-            || len > MAX_RECORD_DATA
-            || size > MAX_RECORD_DATA
-            || header.get(rec::FS_UUID..rec::FS_UUID + 16) != Some(uuid)
-        {
-            return Err(corrupt);
-        }
-        let hblks = header_blocks(version, size);
-        let len_bbs = u64::from(len).div_ceil(BBSIZE as u64);
-        if hblks + len_bbs >= self.bbnum {
-            return Err(corrupt);
-        }
-
-        let mut digest = crc::digest();
-        digest.update(&header[..rec::CRC]);
-        digest.update(&[0u8; 4]);
-        digest.update(&header[rec::CRC + 4..HEADER_CRC_BYTES]);
-        // The CRC takes in only the extension headers the body needs, and only
-        // their cycle words.
-        let ext_covered = len_bbs.div_ceil(CYCLE_WORDS_PER_HEADER).saturating_sub(1);
-        let mut cycle_words = Vec::with_capacity(usize::try_from(len_bbs).unwrap_or(0));
-        for i in 0..64 {
-            cycle_words.push(field(rec::CYCLE_DATA + 4 * i));
-        }
-        for j in 1..hblks {
-            let ext = self.read_bb(reader, self.wrap(blk + j))?;
-            if j <= ext_covered {
-                digest.update(&ext[..EXT_HEADER_CRC_BYTES]);
-            }
-            for i in 0..64 {
-                cycle_words.push(be::u32_at(&ext, 4 + 4 * i).unwrap_or(0));
-            }
-        }
-        let mut body = vec![0u8; usize::try_from(len_bbs).unwrap_or(0) * BBSIZE];
-        for (i, chunk) in body.as_chunks_mut::<BBSIZE>().0.iter_mut().enumerate() {
-            chunk.copy_from_slice(&self.read_bb(reader, self.wrap(blk + hblks + i as u64))?);
-        }
-        let len = len as usize;
-        digest.update(&body[..len]);
-        let stored = u32::from_le_bytes(
-            header[rec::CRC..rec::CRC + 4]
-                .try_into()
-                .map_err(|_| Error::InvalidLogRecord)?,
-        );
-        let computed = digest.finalize();
-        for (i, chunk) in body.as_chunks_mut::<BBSIZE>().0.iter_mut().enumerate() {
-            let word = cycle_words.get(i).copied().ok_or(Error::InvalidLogRecord)?;
-            chunk[..4].copy_from_slice(&word.to_be_bytes());
-        }
-        body.truncate(len);
+        let layout = RecordLayout::decode(&header, blk, self.bbnum, &sb.uuid)?;
+        let (body, computed) = self.read_body(reader, &layout, &header)?;
+        let stored = u32::from_le_bytes(be::bytes(&header, rec::CRC).ok_or_else(refuse)?);
         let mut record = Record {
             lsn: be::u64_at(&header, rec::LSN).unwrap_or(0),
             tail_lsn: be::u64_at(&header, rec::TAIL_LSN).unwrap_or(0),
@@ -249,13 +194,89 @@ impl Log {
             body,
             crc_ok: computed == stored,
             start: blk,
-            next: self.wrap(blk + hblks + len_bbs),
+            next: self.wrap(blk + layout.headers + layout.blocks),
         };
         // mkfs writes the first unmount without a checksum.
-        if stored == 0 && blk == 0 && record.lsn == 1 << 32 && record.is_unmount() {
+        if stored == 0 && record.lsn == 1 << 32 && record.is_unmount() {
             record.crc_ok = true;
         }
         Ok(Some(record))
+    }
+
+    fn read_body<R: BlockRead>(
+        &self,
+        reader: &mut R,
+        layout: &RecordLayout,
+        header: &[u8; BBSIZE],
+    ) -> Result<(Vec<u8>, u32)> {
+        let mut digest = crc::digest();
+        digest.update(&header[..rec::CRC]);
+        digest.update(&[0u8; 4]);
+        digest.update(&header[rec::CRC + 4..HEADER_CRC_BYTES]);
+        // Only the extension headers needed by the body participate in the CRC.
+        let covered = layout.blocks.div_ceil(CYCLE_WORDS_PER_HEADER);
+        let mut words = header[rec::CYCLE_DATA..rec::FMT].to_vec();
+        for j in 1..layout.headers {
+            let ext = self.read_bb(reader, self.wrap(layout.start + j))?;
+            if j < covered {
+                digest.update(&ext[..EXT_HEADER_CRC_BYTES]);
+            }
+            words.extend_from_slice(&ext[4..EXT_HEADER_CRC_BYTES]);
+        }
+        let mut body = vec![0; layout.blocks as usize * BBSIZE];
+        let first = layout.start + layout.headers;
+        for (i, chunk) in body.as_chunks_mut::<BBSIZE>().0.iter_mut().enumerate() {
+            *chunk = self.read_bb(reader, self.wrap(first + i as u64))?;
+        }
+        // Validate the stamped bytes before restoring each original first word.
+        digest.update(&body[..layout.len]);
+        let mut words = words.as_chunks::<4>().0.iter();
+        for chunk in body.as_chunks_mut::<BBSIZE>().0 {
+            chunk[..4].copy_from_slice(words.next().ok_or_else(refuse)?);
+        }
+        body.truncate(layout.len);
+        Ok((body, digest.finalize()))
+    }
+}
+
+fn successive_cycles(previous: u32, current: u32) -> bool {
+    previous.wrapping_add(1) == current
+        || (previous == HEADER_MAGIC - 1 && current == HEADER_MAGIC + 1)
+}
+
+struct RecordLayout {
+    start: u64,
+    headers: u64,
+    blocks: u64,
+    len: usize,
+}
+
+impl RecordLayout {
+    fn decode(header: &[u8; BBSIZE], start: u64, capacity: u64, uuid: &[u8; 16]) -> Result<Self> {
+        let field = |off| be::u32_at(header, off).unwrap_or(0);
+        let cycle = field(rec::CYCLE);
+        if cycle == 0
+            || field(rec::LSN) != cycle
+            || u64::from(field(rec::LSN + 4)) != start
+            || header[rec::FS_UUID..rec::FS_UUID + 16] != *uuid
+        {
+            return Err(refuse());
+        }
+        let (version, len, size) = (field(rec::VERSION), field(rec::LEN), field(rec::SIZE));
+        if version != VERSION_2 || !(1..=MAX_RECORD_DATA).contains(&len) || size > MAX_RECORD_DATA {
+            return Err(refuse());
+        }
+        let headers = header_blocks(version, size);
+        let blocks = u64::from(len).div_ceil(BBSIZE as u64);
+        if headers + blocks >= capacity {
+            return Err(refuse());
+        }
+        Ok(Self {
+            start,
+            headers,
+            blocks,
+            len: len as usize,
+        })
     }
 }
 
@@ -319,80 +340,127 @@ pub(super) fn cursor<R: BlockRead>(
     let Some(Head::At(mut head)) = log.head(reader)? else {
         return Err(refuse());
     };
-    let mut last = log.last_before(reader, head, sb)?;
-    let cut = if !last.crc_ok && last.next == head && log.distance(last.start, head) == 2 {
-        if log.read_range(reader, sb, last.tail_lsn, head)?.err() != Some(last.start) {
-            return Err(refuse());
-        }
-        let cut = last.lsn;
-        head = last.start;
-        last = log.last_before(reader, head, sb)?;
-        Some(cut)
+    let (last, cut) = log.checkpoint_record(reader, sb, &mut head)?;
+    let position = log.resume_position(&last, head, cut)?;
+    let work = if last.is_unmount() {
+        super::replay::Deferred::default()
     } else {
-        None
+        log.pending_work(reader, sb, last.tail_lsn, head)?
     };
-    if last.next != head || !last.crc_ok || (last.fmt != FMT_LINUX_LE && !last.is_unmount()) {
-        return Err(refuse());
-    }
-    let mut cycle = (last.lsn >> 32) as u32;
-    if head <= last.start {
-        cycle = cycle.checked_add(1).ok_or_else(refuse)?;
-        if cycle == HEADER_MAGIC {
-            cycle += 1;
+    Ok((position, last.is_unmount() && cut.is_none(), work))
+}
+
+impl Log {
+    fn checkpoint_record<R: BlockRead>(
+        &self,
+        reader: &mut R,
+        sb: &Superblock,
+        head: &mut u64,
+    ) -> Result<(Record, Option<u64>)> {
+        let last = self.last_before(reader, *head, sb)?;
+        if last.crc_ok || last.next != *head || self.distance(last.start, *head) != 2 {
+            return Ok((last, None));
         }
-    }
-    if cut.is_some_and(|lsn| lsn != ((u64::from(cycle) << 32) | head)) {
-        return Err(refuse());
-    }
-    let mut work = super::replay::Deferred::default();
-    if !last.is_unmount() {
-        let records = log
-            .read_range(reader, sb, last.tail_lsn, head)?
-            .map_err(|_| refuse())?;
-        if records.first().map(|r| r.lsn) != Some(last.tail_lsn) {
+        if self.read_range(reader, sb, last.tail_lsn, *head)?.err() != Some(last.start) {
             return Err(refuse());
         }
-        work = super::replay::deferred(&records)?;
-        work.tail = last.tail_lsn;
-        work.live = log.distance(last.tail_lsn & 0xffff_ffff, head);
-        if work.live + 2 >= log.bbnum {
+        *head = last.start;
+        Ok((self.last_before(reader, *head, sb)?, Some(last.lsn)))
+    }
+
+    fn resume_position(
+        &self,
+        last: &Record,
+        head: u64,
+        cut: Option<u64>,
+    ) -> Result<super::write::Cursor> {
+        if last.next != head || !last.crc_ok || (last.fmt != FMT_LINUX_LE && !last.is_unmount()) {
             return Err(refuse());
         }
-    }
-    Ok((
-        super::write::Cursor {
+        let cycle = last.next_cycle(head)?;
+        if cut.is_some_and(|lsn| lsn != ((u64::from(cycle) << 32) | head)) {
+            return Err(refuse());
+        }
+        Ok(super::write::Cursor {
             previous: last.start as u32,
             cycle,
             block: head as u32,
-            capacity: u32::try_from(log.bbnum).map_err(|_| refuse())?,
-        },
-        last.is_unmount() && cut.is_none(),
-        work,
-    ))
+            capacity: u32::try_from(self.bbnum).map_err(|_| refuse())?,
+        })
+    }
+
+    fn pending_work<R: BlockRead>(
+        &self,
+        reader: &mut R,
+        sb: &Superblock,
+        tail: u64,
+        head: u64,
+    ) -> Result<super::replay::Deferred> {
+        let records = self
+            .read_range(reader, sb, tail, head)?
+            .map_err(|_| refuse())?;
+        if records.first().map(|r| r.lsn) != Some(tail) {
+            return Err(refuse());
+        }
+        let mut work = super::replay::deferred(&records)?;
+        work.tail = tail;
+        work.live = self.distance(tail & 0xffff_ffff, head);
+        if work.live + 2 >= self.bbnum {
+            return Err(refuse());
+        }
+        Ok(work)
+    }
+}
+
+impl Record {
+    fn next_cycle(&self, head: u64) -> Result<u32> {
+        let mut cycle = (self.lsn >> 32) as u32;
+        if head <= self.start {
+            cycle = cycle.checked_add(1).ok_or_else(refuse)?;
+            if cycle == HEADER_MAGIC {
+                cycle += 1;
+            }
+        }
+        Ok(cycle)
+    }
+
+    fn clean_at(&self, head: u64) -> bool {
+        self.next == head && self.is_unmount() && self.crc_ok
+    }
 }
 
 /// Find the head and tail and read the records between them.
 pub(super) fn state<R: BlockRead>(reader: &mut R, sb: &Superblock) -> Result<LogState> {
     let log = Log::new(sb)?;
-    let mut head = match log.head(reader)? {
-        None => return Ok(LogState::Clean),
-        Some(Head::Inconsistent) => return Err(refuse()),
-        Some(Head::At(head)) => head,
-    };
-    // A torn write moves the head back to the bad record, and the tail then
-    // comes from the last good record before it, so each cut starts over.
-    for _ in 0..=TORN_WINDOW {
-        let last = log.last_before(reader, head, sb)?;
-        if last.next == head && last.is_unmount() && last.crc_ok {
-            return Ok(LogState::Clean);
-        }
-        match log.read_range(reader, sb, last.tail_lsn, head)? {
-            Ok(records) => return Ok(LogState::Dirty(records)),
-            Err(new_head) if new_head != head => head = new_head,
-            Err(_) => return Err(refuse()),
-        }
+    match log.head(reader)? {
+        None => Ok(LogState::Clean),
+        Some(Head::Inconsistent) => Err(refuse()),
+        Some(Head::At(head)) => log.scan(reader, sb, head),
     }
-    Err(refuse())
+}
+
+impl Log {
+    fn scan<R: BlockRead>(
+        &self,
+        reader: &mut R,
+        sb: &Superblock,
+        mut head: u64,
+    ) -> Result<LogState> {
+        // A torn write moves the head back to the bad record, and the tail then
+        // comes from the last good record before it, so each cut starts over.
+        for _ in 0..=TORN_WINDOW {
+            let last = self.last_before(reader, head, sb)?;
+            if last.clean_at(head) {
+                return Ok(LogState::Clean);
+            }
+            match self.read_range(reader, sb, last.tail_lsn, head)? {
+                Ok(records) => return Ok(LogState::Dirty(records)),
+                Err(new_head) if new_head != head => head = new_head,
+                Err(_) => return Err(refuse()),
+            }
+        }
+        Err(refuse())
+    }
 }
 
 fn refuse() -> Error {
@@ -459,6 +527,10 @@ impl Log {
                 return Err(refuse());
             }
         }
+        Self::checked_records(records)
+    }
+
+    fn checked_records(records: Vec<Record>) -> Result<core::result::Result<Vec<Record>, u64>> {
         match records.iter().position(|r| !r.crc_ok) {
             None => Ok(Ok(records)),
             Some(bad) if records.len() - bad <= TORN_WINDOW => Ok(Err(records[bad].start)),
@@ -775,5 +847,111 @@ mod tests {
         let mut sb = sb();
         sb.logstart = u64::MAX;
         assert!(is_clean(&mut Mem(volume()), &sb).is_err());
+    }
+    #[test]
+    fn cursor_wraps_past_reserved_header_cycle() {
+        let mut vol = volume();
+        stamp(&mut vol, 0, LOG_BBS, HEADER_MAGIC - 1);
+        record(&mut vol, LOG_BBS - 2, HEADER_MAGIC - 1, 1, UNMOUNT_TRANS);
+        let (pos, clean, work) = cursor(&mut Mem(vol), &sb()).unwrap();
+        assert!(clean && work.is_empty());
+        assert_eq!(
+            (pos.previous, pos.block, pos.cycle),
+            (62, 0, HEADER_MAGIC + 1)
+        );
+    }
+
+    #[test]
+    fn checkpoint_can_only_cover_the_last_torn_record() {
+        let mut vol = volume();
+        record(&mut vol, 0, 1, 1, UNMOUNT_TRANS);
+        record_tail(&mut vol, 2, 1, 1, UNMOUNT_TRANS, 0);
+        tear(&mut vol, 2);
+        let (pos, clean, _) = cursor(&mut Mem(vol.clone()), &sb()).unwrap();
+        assert!(!clean);
+        assert_eq!((pos.previous, pos.block, pos.cycle), (0, 2, 1));
+        tear(&mut vol, 0);
+        assert!(matches!(
+            cursor(&mut Mem(vol), &sb()),
+            Err(Error::InvalidLogRecord)
+        ));
+    }
+
+    #[test]
+    fn header_checks_cycle_location_and_body_limits_before_reading_data() {
+        let mut vol = volume();
+        record(&mut vol, 0, 1, 1, UNMOUNT_TRANS);
+        let log = Log::new(&sb()).unwrap();
+        for (off, value) in [
+            (rec::VERSION, 1),
+            (rec::CYCLE, 0),
+            (rec::LSN, 2),
+            (rec::LSN + 4, 1),
+            (rec::LEN, 0),
+            (rec::LEN, 63 * 512),
+            (rec::SIZE, MAX_RECORD_DATA + 1),
+            (rec::LEN, MAX_RECORD_DATA + 1),
+        ] {
+            let mut reader = Counting {
+                vol: vol.clone(),
+                reads: 0,
+            };
+            bb(&mut reader.vol, 0)[off..off + 4].copy_from_slice(&value.to_be_bytes());
+            assert!(matches!(
+                log.record(&mut reader, 0, &sb()),
+                Err(Error::InvalidLogRecord)
+            ));
+            assert_eq!(reader.reads, 1);
+        }
+        // mkfs may omit the CRC on the initial unmount only.
+        bb(&mut vol, 0)[rec::CRC..rec::CRC + 4].fill(0);
+        assert!(clean(vol));
+    }
+
+    #[test]
+    fn extension_header_covers_the_sixty_fifth_cycle_word() {
+        let sb = Superblock::for_log_tests(1, 16);
+        let log = Log::new(&sb).unwrap();
+        let mut vol = vec![0; LOG_BASE + 128 * BBSIZE];
+        record(&mut vol, 0, 1, 2, 0);
+        let h = bb(&mut vol, 0);
+        h[12..16].copy_from_slice(&32773u32.to_be_bytes());
+        h[320..324].copy_from_slice(&65536u32.to_be_bytes());
+        h[32..36].fill(0);
+        h[44..48].copy_from_slice(b"head");
+        bb(&mut vol, 1)[4..8].copy_from_slice(b"tail");
+        let body = LOG_BASE + 2 * BBSIZE;
+        vol[body + 32772] = 9;
+        let mut digest = crc::digest();
+        digest.update(&bb(&mut vol, 0)[..328]);
+        digest.update(&bb(&mut vol, 1)[..260]);
+        digest.update(&vol[body..body + 32773]);
+        bb(&mut vol, 0)[32..36].copy_from_slice(&digest.finalize().to_le_bytes());
+        let mut reader = Mem(vol);
+        let rec = log.record(&mut reader, 0, &sb).unwrap().unwrap();
+        assert!(rec.crc_ok);
+        assert_eq!(rec.next, 67);
+        assert_eq!(&rec.body[..4], b"head");
+        assert_eq!(&rec.body[32768..], b"tail\x09");
+        bb(&mut reader.0, 1)[4] ^= 1;
+        assert!(!log.record(&mut reader, 0, &sb).unwrap().unwrap().crc_ok);
+    }
+    #[test]
+    fn only_a_complete_unmount_may_use_the_log_client() {
+        let mut vol = volume();
+        record(&mut vol, 0, 1, 1, UNMOUNT_TRANS);
+        let mut last = Log::new(&sb())
+            .unwrap()
+            .record(&mut Mem(vol), 0, &sb())
+            .unwrap()
+            .unwrap();
+        let defer = |rec: &Record| super::super::replay::deferred(core::slice::from_ref(rec));
+        assert!(defer(&last).unwrap().is_empty());
+        last.body[OP_FLAGS] = 0;
+        assert!(matches!(defer(&last), Err(Error::InvalidLogRecord)));
+        last.body[8] = 0xff;
+        assert!(matches!(defer(&last), Err(Error::InvalidLogRecord)));
+        last.body.truncate(11);
+        assert!(matches!(defer(&last), Err(Error::InvalidLogRecord)));
     }
 }

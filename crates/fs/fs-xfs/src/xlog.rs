@@ -65,21 +65,9 @@ impl XlogFrame {
         buf: &[u8],
         expected_uuid: &[u8; 16],
     ) -> Result<Option<(Self, usize)>, XfsError> {
-        if buf.len() < 512 {
-            return Err(XfsError::BufferTooShort);
-        }
-        let magic = read_be_u32(buf, 0);
-        if magic == 0 {
+        let Some((raw_len, total)) = frame_lengths(buf)? else {
             return Ok(None);
-        }
-        if magic != XLOG_HEADER_MAGIC_NUM {
-            return Err(XfsError::InvalidLogRecord);
-        }
-        let payload_len = read_be_u32(buf, 20) as usize;
-        let raw_len = XLOG_SECTOR_HDR_SIZE
-            .checked_add(payload_len)
-            .ok_or(XfsError::Overflow)?;
-        let total = raw_len.next_multiple_of(512);
+        };
         if total > buf.len() {
             return Err(XfsError::InvalidLogRecord);
         }
@@ -104,11 +92,34 @@ impl XlogFrame {
                 cycle,
                 op_kind,
                 target_ino,
-                payload: buf[XLOG_SECTOR_HDR_SIZE..XLOG_SECTOR_HDR_SIZE + payload_len].to_vec(),
+                payload: buf[XLOG_SECTOR_HDR_SIZE..raw_len].to_vec(),
             },
             total,
         )))
     }
+}
+
+// Both the scanner and decoder must agree on the padded span before
+// allocating space or validating the checksum.
+fn frame_lengths(buf: &[u8]) -> Result<Option<(usize, usize)>, XfsError> {
+    if buf.len() < 512 {
+        return Err(XfsError::BufferTooShort);
+    }
+    let magic = read_be_u32(buf, 0);
+    if magic == 0 {
+        return Ok(None);
+    }
+    if magic != XLOG_HEADER_MAGIC_NUM {
+        return Err(XfsError::InvalidLogRecord);
+    }
+    let payload_len = read_be_u32(buf, 20) as usize;
+    let raw_len = XLOG_SECTOR_HDR_SIZE
+        .checked_add(payload_len)
+        .ok_or(XfsError::Overflow)?;
+    let total = raw_len
+        .checked_next_multiple_of(512)
+        .ok_or(XfsError::Overflow)?;
+    Ok(Some((raw_len, total)))
 }
 
 /// Lock-free atomic LSN fence coordinating concurrent CIL appends with checkpoints.
@@ -299,19 +310,10 @@ impl XlogRing {
         let mut hdr = [0u8; 512];
         while off + 512 <= self.len_bytes {
             dev.read_bytes(self.base_byte + off, &mut hdr)?;
-            let magic = read_be_u32(&hdr, 0);
-            if magic == 0 {
+            let Some((_, total)) = frame_lengths(&hdr)? else {
                 break;
-            }
-            if magic != XLOG_HEADER_MAGIC_NUM {
-                return Err(XfsError::InvalidLogRecord);
-            }
-            let payload_len = read_be_u32(&hdr, 20) as usize;
-            let raw_len = XLOG_SECTOR_HDR_SIZE
-                .checked_add(payload_len)
-                .ok_or(XfsError::Overflow)?;
-            let total = raw_len.next_multiple_of(512);
-            if off + total as u64 > self.len_bytes {
+            };
+            if total as u64 > self.len_bytes - off {
                 return Err(XfsError::InvalidLogRecord);
             }
             let mut full = alloc::vec![0u8; total];
@@ -346,6 +348,92 @@ impl XlogRing {
 mod tests {
     use super::*;
     use crate::block_dev::MemBlockDevice;
+
+    #[test]
+    fn frame_limits_and_invalid_headers_are_checked_before_replay() {
+        let uuid = [7; 16];
+        let mut frame = XlogFrame {
+            cycle: 1,
+            lsn: 1,
+            op_kind: XLOG_OP_COMMIT,
+            target_ino: 42,
+            payload: alloc::vec![3; 448],
+        };
+        let decode = |bytes: &[u8]| XlogFrame::decode_sector_aligned(bytes, &uuid);
+        assert_eq!(decode(&[0; 511]), Err(XfsError::BufferTooShort));
+        assert_eq!(decode(&[0; 512]), Ok(None));
+        let raw = frame.encode_sector_aligned(uuid);
+        assert_eq!(decode(&raw), Ok(Some((frame.clone(), 512))));
+        frame.payload.push(4);
+        let mut raw = frame.encode_sector_aligned(uuid);
+        assert_eq!(decode(&raw), Ok(Some((frame.clone(), 1024))));
+        assert_eq!(decode(&raw[..1023]), Err(XfsError::InvalidLogRecord));
+        assert_eq!(
+            XlogFrame::decode_sector_aligned(&raw, &[8; 16]),
+            Err(XfsError::InvalidLogRecord)
+        );
+        raw[1023] ^= 1;
+        assert_eq!(decode(&raw), Err(XfsError::BadCrc));
+        raw[0] = 0;
+        assert_eq!(decode(&raw), Err(XfsError::InvalidLogRecord));
+        for (cycle, lsn) in [(0, 1), (1, 0), (u32::MAX, 1), (1, u64::MAX)] {
+            frame.cycle = cycle;
+            frame.lsn = lsn;
+            assert_eq!(
+                decode(&frame.encode_sector_aligned(uuid)),
+                Err(XfsError::InvalidLogRecord)
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_respects_ring_end_and_checkpoint_order() {
+        let uuid = [7; 16];
+        let mut dev = MemBlockDevice::new(2048);
+        let mut ring = XlogRing::new(512, 1024, uuid).unwrap();
+        assert_eq!(ring.checkpoint_lsn(), 0);
+        let mut frame = XlogFrame {
+            cycle: 5,
+            lsn: 2,
+            op_kind: XLOG_OP_CHECKPOINT,
+            target_ino: 42,
+            payload: Vec::new(),
+        };
+        dev.write_bytes(512, &frame.encode_sector_aligned(uuid))
+            .unwrap();
+        frame.op_kind = XLOG_OP_COMMIT;
+        dev.write_bytes(1024, &frame.encode_sector_aligned(uuid))
+            .unwrap();
+        assert_eq!(ring.scan_pending(&dev), Err(XfsError::InvalidLogRecord));
+        frame.lsn = 3;
+        dev.write_bytes(1024, &frame.encode_sector_aligned(uuid))
+            .unwrap();
+        assert_eq!(ring.scan_pending(&dev).unwrap(), [frame.clone()]);
+        assert_eq!(ring.checkpoint_lsn(), 2);
+        frame.payload.resize(449, 4);
+        dev.write_bytes(1024, &frame.encode_sector_aligned(uuid))
+            .unwrap();
+        assert_eq!(ring.scan_pending(&dev), Err(XfsError::InvalidLogRecord));
+        assert_eq!(
+            ring.append_commit(&mut dev, 42, &[9; 961]),
+            Err(XfsError::NoSpace)
+        );
+        assert_eq!(ring.append_commit(&mut dev, 42, &[9; 960]), Ok(5));
+        let wrapped = ring.scan_pending(&dev).unwrap();
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!((wrapped[0].lsn, wrapped[0].cycle), (5, 6));
+    }
+
+    #[test]
+    fn checkpoint_fence_blocks_allocation_and_never_wraps() {
+        let fence = XlogLsnFence::new(LSN_MASK - 1);
+        assert_eq!(fence.begin_checkpoint(), LSN_MASK - 1);
+        assert_eq!(fence.next_lsn(), None);
+        fence.end_checkpoint();
+        assert_eq!(fence.next_lsn(), Some(LSN_MASK));
+        assert_eq!(fence.next_lsn(), None);
+        assert_eq!(fence.current_lsn(), LSN_MASK);
+    }
 
     #[test]
     fn xlog_append_replay_tamper_and_checkpoint() {

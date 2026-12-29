@@ -135,10 +135,10 @@ impl XfsV5 {
         let agf = Agf::decode(agf0_sector)?;
         let agi = Agi::decode(agi0_sector)?;
         let agfl = Agfl::decode(agfl0_sector)?;
-        if agf.seqno != 0 || agi.seqno != 0 || agfl.seqno != 0 {
+        if [agf.seqno, agi.seqno, agfl.seqno] != [0; 3] {
             return Err(XfsError::InvalidGeometry);
         }
-        if agf.length != sb.agblocks || agi.length != sb.agblocks {
+        if [agf.length, agi.length] != [sb.agblocks; 2] {
             return Err(XfsError::InvalidGeometry);
         }
         Ok((sb, agf, agi, agfl))
@@ -160,12 +160,7 @@ impl XfsV5 {
     /// # Errors
     /// Returns [`XfsError`] on invalid name, missing parent, duplicate entry, or space error.
     pub fn create(&mut self, parent_ino: u64, name: &str, mode: u16) -> Result<u64, XfsError> {
-        self.insert_entry(
-            parent_ino,
-            name,
-            FileType::Regular,
-            0o100_000 | (mode & 0o7777),
-        )
+        self.insert_entry(parent_ino, name, FileType::Regular, mode)
     }
 
     /// Creates a new subdirectory in directory `parent_ino`.
@@ -173,12 +168,22 @@ impl XfsV5 {
     /// # Errors
     /// Returns [`XfsError`] on invalid name, missing parent, duplicate entry, or space error.
     pub fn mkdir(&mut self, parent_ino: u64, name: &str, mode: u16) -> Result<u64, XfsError> {
-        self.insert_entry(
-            parent_ino,
-            name,
-            FileType::Directory,
-            0o040_000 | (mode & 0o7777),
-        )
+        self.insert_entry(parent_ino, name, FileType::Directory, mode)
+    }
+
+    fn allocate_number(&mut self) -> Result<u64, XfsError> {
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.checked_add(1).ok_or(XfsError::Overflow)?;
+        if self.agis[0].freecount == 0 {
+            self.agis[0].count = self.agis[0].count.saturating_add(64);
+            self.agis[0].freecount = 64;
+            self.sb.icount = self.sb.icount.saturating_add(64);
+            self.sb.ifree = self.sb.ifree.saturating_add(64);
+        }
+        self.agis[0].freecount -= 1;
+        self.sb.ifree = self.sb.ifree.saturating_sub(1);
+
+        Ok(ino)
     }
 
     fn insert_entry(
@@ -196,21 +201,11 @@ impl XfsV5 {
         if parent.entries.contains_key(name) {
             return Err(XfsError::AlreadyExists);
         }
-        let ino = self.next_ino;
-        self.next_ino = self.next_ino.checked_add(1).ok_or(XfsError::Overflow)?;
-        if self.agis[0].freecount == 0 {
-            self.agis[0].count = self.agis[0].count.saturating_add(64);
-            self.agis[0].freecount = 64;
-            self.sb.icount = self.sb.icount.saturating_add(64);
-            self.sb.ifree = self.sb.ifree.saturating_add(64);
-        }
-        self.agis[0].freecount -= 1;
-        self.sb.ifree = self.sb.ifree.saturating_sub(1);
-
+        let ino = self.allocate_number()?;
         let node = FsNode {
             ino,
             ftype,
-            mode,
+            mode: ftype.mode(mode),
             uid: 0,
             gid: 0,
             nlink: if ftype == FileType::Directory { 2 } else { 1 },
@@ -278,37 +273,47 @@ impl XfsV5 {
         let end = offset
             .checked_add(payload.len())
             .ok_or(XfsError::Overflow)?;
-        let needed_blocks = if end == 0 {
-            0u64
-        } else {
-            end.div_ceil(bs) as u64
-        };
+        let needed_blocks = end.div_ceil(bs) as u64;
         let current_blocks: u64 = node.extents.iter().map(|e| e.block_count as u64).sum();
 
         if needed_blocks > current_blocks {
-            let delta = needed_blocks - current_blocks;
-            let ag_len = self.agfs[0].length as u64;
-            let free_now = self.agfs[0].freeblks as u64;
-            let used_now = ag_len - 4 - free_now;
-            let (_new_used, new_free) = ag_alloc_blocks(ag_len, 4, used_now, free_now, delta)?;
-            let phys_start = self.free_tree.alloc(delta)?;
-            self.agfs[0].freeblks = new_free as u32;
-            self.sb.fdblocks = self
-                .sb
-                .fdblocks
-                .checked_sub(delta)
-                .ok_or(XfsError::NoSpace)?;
-
-            let ext = Extent {
-                state: ExtentState::Normal,
-                start_off: current_blocks,
-                start_block: phys_start,
-                block_count: delta as u32,
-            };
-            let node_mut = self.nodes.get_mut(&ino).ok_or(XfsError::NotFound)?;
-            node_mut.extents.push(ext);
+            self.extend_file(ino, current_blocks, needed_blocks - current_blocks)?;
         }
+        self.write_data(ino, offset, end, payload)
+    }
 
+    fn extend_file(&mut self, ino: u64, current_blocks: u64, delta: u64) -> Result<(), XfsError> {
+        let ag_len = self.agfs[0].length as u64;
+        let free_now = self.agfs[0].freeblks as u64;
+        let used_now = ag_len - 4 - free_now;
+        let (_new_used, new_free) = ag_alloc_blocks(ag_len, 4, used_now, free_now, delta)?;
+        let phys_start = self.free_tree.alloc(delta)?;
+        self.agfs[0].freeblks = new_free as u32;
+        self.sb.fdblocks = self
+            .sb
+            .fdblocks
+            .checked_sub(delta)
+            .ok_or(XfsError::NoSpace)?;
+
+        let ext = Extent {
+            state: ExtentState::Normal,
+            start_off: current_blocks,
+            start_block: phys_start,
+            block_count: delta as u32,
+        };
+        let node_mut = self.nodes.get_mut(&ino).ok_or(XfsError::NotFound)?;
+        node_mut.extents.push(ext);
+        Ok(())
+    }
+
+    fn write_data(
+        &mut self,
+        ino: u64,
+        offset: usize,
+        end: usize,
+        payload: &[u8],
+    ) -> Result<usize, XfsError> {
+        let bs = self.sb.blocksize as usize;
         let node_mut = self.nodes.get_mut(&ino).ok_or(XfsError::NotFound)?;
         if end > node_mut.data.len() {
             node_mut.data.resize(end, 0);
@@ -363,12 +368,7 @@ impl XfsV5 {
         Ok(out)
     }
 
-    /// Unlinks a file or empty directory from `parent_ino`, returning its extents
-    /// to the AG free-extent tree and preserving block conservation.
-    ///
-    /// # Errors
-    /// Returns [`XfsError`] if missing, wrong type, or directory non-empty.
-    pub fn unlink(&mut self, parent_ino: u64, name: &str) -> Result<(), XfsError> {
+    fn unlink_target(&self, parent_ino: u64, name: &str) -> Result<(u64, FileType), XfsError> {
         let (target_ino, ftype) = {
             let parent = self.nodes.get(&parent_ino).ok_or(XfsError::NotFound)?;
             if parent.ftype != FileType::Directory {
@@ -382,6 +382,16 @@ impl XfsV5 {
                 return Err(XfsError::NotEmpty);
             }
         }
+        Ok((target_ino, ftype))
+    }
+
+    /// Unlinks a file or empty directory from `parent_ino`, returning its extents
+    /// to the AG free-extent tree and preserving block conservation.
+    ///
+    /// # Errors
+    /// Returns [`XfsError`] if missing, wrong type, or directory non-empty.
+    pub fn unlink(&mut self, parent_ino: u64, name: &str) -> Result<(), XfsError> {
+        let (target_ino, ftype) = self.unlink_target(parent_ino, name)?;
         let removed = self.nodes.remove(&target_ino).ok_or(XfsError::NotFound)?;
         let parent_mut = self.nodes.get_mut(&parent_ino).ok_or(XfsError::NotFound)?;
         parent_mut.entries.remove(name);
@@ -506,6 +516,20 @@ impl XfsV5 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inode_chunk_is_extended_only_after_last_free_slot() {
+        let mut fs = XfsV5::format(4096, 512, 1, 128).unwrap();
+        let root = fs.sb.rootino;
+        for i in 0..63 {
+            fs.create(root, &alloc::format!("entry-{i}"), 0o644)
+                .unwrap();
+        }
+        assert_eq!((fs.sb.icount, fs.sb.ifree), (64, 0));
+        fs.create(root, "next", 0o600).unwrap();
+        assert_eq!((fs.sb.icount, fs.sb.ifree), (128, 63));
+        assert_eq!((fs.agis[0].count, fs.agis[0].freecount), (128, 63));
+    }
 
     #[test]
     fn rw_lifecycle_invariants_and_journal_replay() {

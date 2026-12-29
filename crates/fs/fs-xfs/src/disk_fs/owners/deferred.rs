@@ -33,7 +33,7 @@ fn check_storage<D: XfsBlockDevice>(
 }
 
 fn check_owner<D: XfsBlockDevice>(fs: &DiskXfs<D>, owner: u64, shared: bool) -> Result<()> {
-    if !fs.rmap_enabled() || (shared && !fs.shared_enabled()) || owner == 0 || owner >> 63 != 0 {
+    if owner == 0 || owner >> 63 != 0 {
         return Err(XfsError::InvalidLogRecord);
     }
     fs.validate_inode(owner, true)?;
@@ -57,25 +57,7 @@ impl Owners {
         }
         for &r in ranges {
             let start = check_storage(fs, ag, nodes, r)?;
-            if let Action::Reverse {
-                owner,
-                offset,
-                map,
-                shared,
-            } = r.action
-            {
-                if offset > (1u64 << 54) - r.count {
-                    return Err(XfsError::InvalidLogRecord);
-                }
-                check_owner(fs, owner, shared)?;
-                let mapping = Mapping {
-                    start,
-                    len: r.count as u32,
-                    owner,
-                    offset,
-                };
-                self.undo_reverse(ag, mapping, map, ranges, r)?;
-            }
+            self.check_reverse(fs, ag, start, ranges, r)?;
         }
         for &r in ranges {
             if !matches!(r.action, Action::Reverse { .. }) {
@@ -83,6 +65,37 @@ impl Owners {
             }
         }
         Ok(())
+    }
+
+    fn check_reverse<D: XfsBlockDevice>(
+        &mut self,
+        fs: &DiskXfs<D>,
+        ag: &AgState,
+        start: u32,
+        ranges: &[Pending],
+        r: Pending,
+    ) -> Result<()> {
+        let Action::Reverse {
+            owner,
+            offset,
+            map,
+            shared,
+        } = r.action
+        else {
+            return Ok(());
+        };
+        if !fs.rmap_enabled() || (shared && !fs.shared_enabled()) || offset > (1u64 << 54) - r.count
+        {
+            return Err(XfsError::InvalidLogRecord);
+        }
+        check_owner(fs, owner, shared)?;
+        let mapping = Mapping {
+            start,
+            len: r.count as u32,
+            owner,
+            offset,
+        };
+        self.undo_reverse(ag, mapping, map, ranges, r)
     }
 
     /// Check the final number of shareable mappings on every subinterval.

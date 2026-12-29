@@ -123,6 +123,62 @@ fn expiry(now: u64, duration: u32, big: bool) -> Result<u32> {
     }
 }
 
+fn exceeds_limit(d: &[u8], defaults: &[u8], offset: usize, value: u64) -> bool {
+    let limit = match read_be_u64(d, offset) {
+        0 => read_be_u64(defaults, offset),
+        v => v,
+    };
+    limit != 0 && value > limit
+}
+
+fn enforce_growth(
+    hard: bool,
+    soft: bool,
+    deadline: u32,
+    big: bool,
+    clock: Option<u64>,
+) -> Result<()> {
+    if hard {
+        return Err(XfsError::NoSpace);
+    }
+    if soft && deadline != 0 {
+        let until = u64::from(deadline) * if big { 4 } else { 1 };
+        if clock.ok_or(XfsError::UnsupportedVersion)? > until {
+            return Err(XfsError::NoSpace);
+        }
+    }
+    Ok(())
+}
+
+fn update_timer(
+    d: &mut [u8],
+    defaults: &[u8],
+    hard: usize,
+    timer: usize,
+    value: u64,
+    enforce: bool,
+    clock: Option<u64>,
+) -> Result<()> {
+    let over_hard = exceeds_limit(d, defaults, hard, value);
+    let over_soft = exceeds_limit(d, defaults, hard + 8, value);
+    let big = d[3] & 0x80 != 0;
+    let mut deadline = read_be_u32(d, timer);
+    if enforce {
+        enforce_growth(over_hard, over_soft, deadline, big, clock)?;
+    }
+    if !over_soft && !over_hard {
+        deadline = 0;
+    } else if deadline == 0 {
+        deadline = expiry(
+            clock.ok_or(XfsError::UnsupportedVersion)?,
+            read_be_u32(defaults, timer),
+            big,
+        )?;
+    }
+    d[timer..timer + 4].copy_from_slice(&deadline.to_be_bytes());
+    Ok(())
+}
+
 fn charge(
     d: &mut [u8],
     defaults: &[u8],
@@ -132,7 +188,6 @@ fn charge(
     clock: Option<u64>,
 ) -> Result<()> {
     let ((blocks, files), (now, inodes)) = delta;
-    let big = d[3] & 0x80 != 0;
     for (prev, next, count, hard, timer) in [(blocks, now, 40, 8, 60), (files, inodes, 48, 24, 56)]
     {
         let stored = read_be_u64(d, count);
@@ -141,36 +196,15 @@ fn charge(
             .and_then(|v| v.checked_add(next))
             .ok_or(XfsError::ConservationViolation)?;
         if id != 0 && value != stored {
-            let limit = |offset| match read_be_u64(d, offset) {
-                0 => read_be_u64(defaults, offset),
-                v => v,
-            };
-            let max = limit(hard);
-            let soft = limit(hard + 8);
-            let over_hard = max != 0 && value > max;
-            let over_soft = soft != 0 && value > soft;
-            let mut deadline = read_be_u32(d, timer);
-            if enforce && value > stored {
-                if over_hard {
-                    return Err(XfsError::NoSpace);
-                }
-                if over_soft && deadline != 0 {
-                    let until = u64::from(deadline) * if big { 4 } else { 1 };
-                    if clock.ok_or(XfsError::UnsupportedVersion)? > until {
-                        return Err(XfsError::NoSpace);
-                    }
-                }
-            }
-            if !over_soft && !over_hard {
-                deadline = 0;
-            } else if deadline == 0 {
-                deadline = expiry(
-                    clock.ok_or(XfsError::UnsupportedVersion)?,
-                    read_be_u32(defaults, timer),
-                    big,
-                )?;
-            }
-            d[timer..timer + 4].copy_from_slice(&deadline.to_be_bytes());
+            update_timer(
+                d,
+                defaults,
+                hard,
+                timer,
+                value,
+                enforce && value > stored,
+                clock,
+            )?;
         }
         d[count..count + 8].copy_from_slice(&value.to_be_bytes());
     }
@@ -180,6 +214,20 @@ fn charge(
 }
 
 impl RawDinode {
+    fn add_usage(&self, flags: u16, usage: &mut Usage) -> Result<()> {
+        if self.mode == 0 || self.realtime {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        for (domain, id) in [(USER, self.uid), (GROUP, self.gid), (PROJECT, self.project)] {
+            if flags & domain.account != 0 {
+                let (blocks, files) = usage.entry((domain, id)).or_default();
+                *blocks = blocks.checked_add(self.nblocks).ok_or(XfsError::Overflow)?;
+                *files += 1;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_project(&self, file: &Self) -> Result<()> {
         if self.inherit_project && self.project != file.project {
             return Err(XfsError::CrossProject);
@@ -219,6 +267,11 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let off = fsbno_to_byte(block, self.agblklog, self.sb.agblocks, 4096)?;
         let mut buf = alloc::vec![0;4096];
         self.dev.read_bytes(off, &mut buf)?;
+        self.verify_quota_chunk(domain, id, &buf)?;
+        Ok((off, buf))
+    }
+
+    fn verify_quota_chunk(&self, domain: Domain, id: u32, buf: &[u8]) -> Result<()> {
         let first = id - id % PER_BLOCK;
         for (i, dq) in buf.as_chunks::<DQSIZE>().0.iter().enumerate() {
             if &dq[..3] != b"DQ\x01"
@@ -230,7 +283,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 return Err(XfsError::InvalidGeometry);
             }
         }
-        Ok((off, buf))
+        Ok(())
     }
 
     fn allocate_chunk(&mut self, domain: Domain, id: u32) -> Result<(u64, Vec<u8>)> {
@@ -238,9 +291,20 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let mut exts = self.load_data_extents(&inode)?;
         let bigtime = self.sb.features_incompat & XFS_SB_FEAT_INCOMPAT_BIGTIME != 0;
         let buf = new_chunk(domain, id, self.meta_uuid, bigtime)?;
+        let block = self.map_quota_chunk(&mut inode, &mut exts, id)?;
+        let off = fsbno_to_byte(block, self.agblklog, self.sb.agblocks, 4096)?;
+        Ok((off, buf))
+    }
+
+    fn map_quota_chunk(
+        &mut self,
+        inode: &mut RawDinode,
+        exts: &mut Vec<Extent>,
+        id: u32,
+    ) -> Result<u64> {
         let (block, _) = self.alloc_blocks_any_ag(self.ino_to_ag(inode.ino)?, 1)?;
         insert_or_merge_extent(
-            &mut exts,
+            exts,
             Extent {
                 state: ExtentState::Normal,
                 start_off: u64::from(id / PER_BLOCK),
@@ -249,12 +313,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             },
         )?;
         // Classic Linux quota inodes map chunks beyond EOF without growing i_size.
-        self.rebuild_maps(&mut inode, &exts)?;
-        self.write_inode(&inode)?;
-        Ok((
-            fsbno_to_byte(block, self.agblklog, self.sb.agblocks, 4096)?,
-            buf,
-        ))
+        self.rebuild_maps(inode, exts)?;
+        self.write_inode(inode)?;
+        Ok(block)
     }
 
     fn quota(&self, domain: Domain, id: u32) -> Result<Quota> {
@@ -295,6 +356,26 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         Ok((di.project, di.inherit_project))
     }
 
+    pub(super) fn is_internal_inode(&self, ino: u64) -> bool {
+        [
+            64,
+            72,
+            USER.inode_field,
+            GROUP.inode_field,
+            PROJECT.inode_field,
+        ]
+        .iter()
+        .any(|&field| read_be_u64(&self.sb_raw, field) == ino)
+    }
+
+    fn original_inode(&self, ino: u64) -> Result<RawDinode> {
+        let mut raw = [0; 512];
+        self.dev
+            .inner
+            .read_bytes(self.ino_to_byte_offset(ino)?, &mut raw)?;
+        RawDinode::decode(&raw, ino, &self.meta_uuid)
+    }
+
     // The device still contains the original inode images until commit.
     // Consult the original allocation bitmap too: a new chunk may contain
     // unrelated old bytes, and free+reuse can change the owner in one edit.
@@ -303,42 +384,41 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let mut new = Usage::new();
         let batch = self.dev.batch.as_ref().ok_or(XfsError::InvalidLogRecord)?;
         for &ino in &batch.quota_inodes {
-            if [64, 72, 160, 168, 232]
-                .iter()
-                .any(|&o| read_be_u64(&self.sb_raw, o) == ino)
-            {
+            if self.is_internal_inode(ino) {
                 continue;
             }
-            let idx = self.ino_to_ag(ino)?;
-            let rel = (ino & ((1u64 << (self.agblklog + self.inopblog)) - 1)) as u32;
-            let current = &self.ags[idx];
-            let original = self.undo.get(&idx).unwrap_or(current);
-            for (ag, map, before) in [(original, &mut old, true), (current, &mut new, false)] {
-                if !ag.inobt_recs.iter().any(|rec| rec.is_allocated(rel)) {
-                    continue;
-                }
-                let di = if before {
-                    let mut raw = [0; 512];
-                    self.dev
-                        .inner
-                        .read_bytes(self.ino_to_byte_offset(ino)?, &mut raw)?;
-                    RawDinode::decode(&raw, ino, &self.meta_uuid)?
-                } else {
-                    self.read_inode(ino)?
-                };
-                if di.mode == 0 || di.realtime {
-                    return Err(XfsError::UnsupportedVersion);
-                }
-                for (domain, id) in [(USER, di.uid), (GROUP, di.gid), (PROJECT, di.project)] {
-                    if flags & domain.account != 0 {
-                        let (blocks, files) = map.entry((domain, id)).or_default();
-                        *blocks = blocks.checked_add(di.nblocks).ok_or(XfsError::Overflow)?;
-                        *files += 1;
-                    }
-                }
-            }
+            self.account_inode(ino, flags, &mut old, &mut new)?;
         }
         Ok((old, new))
+    }
+
+    fn account_inode(&self, ino: u64, flags: u16, old: &mut Usage, new: &mut Usage) -> Result<()> {
+        let idx = self.ino_to_ag(ino)?;
+        let rel = (ino & ((1u64 << (self.agblklog + self.inopblog)) - 1)) as u32;
+        let current = &self.ags[idx];
+        let original = self.undo.get(&idx).unwrap_or(current);
+        let allocated = |ag: &AgState| ag.inobt_recs.iter().any(|rec| rec.is_allocated(rel));
+        if allocated(original) {
+            self.original_inode(ino)?.add_usage(flags, old)?;
+        }
+        if allocated(current) {
+            self.read_inode(ino)?.add_usage(flags, new)?;
+        }
+        Ok(())
+    }
+
+    fn check_project_target(&self, di: &RawDinode, inherit: bool) -> Result<()> {
+        if inherit {
+            if di.ftype() != FileType::Directory {
+                return Err(XfsError::InvalidFileType);
+            }
+            if !self.read_dir_entries(di)?.1.is_empty() {
+                return Err(XfsError::NotEmpty);
+            }
+        } else if di.ftype() != FileType::Regular || di.nlink != 1 {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        Ok(())
     }
 
     fn apply_charge(
@@ -427,16 +507,7 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
             {
                 return Err(XfsError::UnsupportedVersion);
             }
-            if inherit {
-                if di.ftype() != FileType::Directory {
-                    return Err(XfsError::InvalidFileType);
-                }
-                if !fs.read_dir_entries(&di)?.1.is_empty() {
-                    return Err(XfsError::NotEmpty);
-                }
-            } else if di.ftype() != FileType::Regular || di.nlink != 1 {
-                return Err(XfsError::UnsupportedVersion);
-            }
+            fs.check_project_target(&di, inherit)?;
             di.project = id;
             di.inherit_project = inherit;
             fs.write_inode(&di)?;
@@ -490,6 +561,34 @@ mod tests {
         assert_eq!(fs.group_quota(65), Err(XfsError::NotFound));
         fs.write(ino, 4096 + 108, &[0; 4]).unwrap();
         assert_eq!(fs.group_quota(32), Err(XfsError::InvalidGeometry));
+    }
+
+    #[test]
+    fn user_quota_reports_persisted_counts_and_per_user_limits() {
+        let device = crate::block_dev::MemBlockDevice::new(128 * 4096);
+        let mut fs = DiskXfs::format(device, 4096, 512, 1, 128, 0).unwrap();
+        let ino = fs.create(fs.sb.rootino, "users", 0o600).unwrap();
+        let mut buf = new_chunk(USER, 29, fs.meta_uuid, false).unwrap();
+        let dq = &mut buf[29 * DQSIZE..30 * DQSIZE];
+        for (off, value) in [(8, 41u64), (24, 17), (40, 22), (48, 4)] {
+            dq[off..off + 8].copy_from_slice(&value.to_be_bytes());
+        }
+        xfs_write_crc(dq, 108);
+        fs.write(ino, 0, &buf).unwrap();
+        fs.sb_raw[160..168].copy_from_slice(&ino.to_be_bytes());
+        fs.sb_raw[176..178].copy_from_slice(&5u16.to_be_bytes());
+        assert_eq!(
+            fs.user_quota(29),
+            Ok(UserQuota {
+                uid: 29,
+                blocks: 22,
+                inodes: 4,
+                block_limit: 41,
+                inode_limit: 17,
+            })
+        );
+        assert_eq!(fs.user_quota(30), Err(XfsError::NotFound));
+        assert_eq!(fs.group_quota(29), Err(XfsError::UnsupportedVersion));
     }
 
     #[test]

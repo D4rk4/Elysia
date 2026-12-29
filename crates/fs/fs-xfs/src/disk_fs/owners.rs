@@ -22,6 +22,26 @@ pub(super) struct Owners {
     unique: Vec<(u64, u64)>,
     maps: Vec<Vec<Mapping>>,
 }
+#[derive(Default)]
+struct Delta {
+    shared: i64,
+    private: i64,
+    removed: i64,
+}
+
+impl Mapping {
+    fn continues(&self, next: &Self) -> bool {
+        if self.owner != next.owner || self.start.checked_add(self.len) != Some(next.start) {
+            return false;
+        }
+        if self.owner >> 63 != 0 || self.offset & BMBT != 0 {
+            self.offset == next.offset
+        } else {
+            self.offset + u64::from(self.len) == next.offset
+        }
+    }
+}
+
 impl Owners {
     fn add(&mut self, shift: u8, e: Extent, owner: u64, flags: u64, shared: bool) -> Result<()> {
         let ag = (e.start_block >> shift) as usize;
@@ -45,32 +65,37 @@ impl Owners {
         }
         Ok(())
     }
+    fn boundaries(&self) -> BTreeMap<u64, Delta> {
+        let mut events = BTreeMap::<u64, Delta>::new();
+        for (&p, &delta) in &self.changes {
+            events.entry(p).or_default().shared = delta;
+        }
+        for &(start, end) in &self.unique {
+            events.entry(start).or_default().private += 1;
+            events.entry(end).or_default().private -= 1;
+        }
+        events
+    }
+
     /// Keep surviving references allocated, even if several names disappear
     /// in this transaction. Never decrement storage more than once.
     pub(super) fn released(&self, freed: Vec<(u64, u64)>) -> Result<Vec<(u64, u64)>> {
-        let mut events: BTreeMap<u64, (i64, i64)> = BTreeMap::new();
-        for (&p, &delta) in &self.changes {
-            events.entry(p).or_default().0 += delta;
-        }
-        for &(a, b) in &self.unique {
-            events.entry(a).or_default().0 += 1;
-            events.entry(b).or_default().0 -= 1;
-        }
+        let mut events = self.boundaries();
         for (start, n) in freed {
-            events.entry(start).or_default().1 += 1;
+            events.entry(start).or_default().removed += 1;
             events
                 .entry(start.checked_add(n).ok_or(XfsError::Overflow)?)
                 .or_default()
-                .1 -= 1;
+                .removed -= 1;
         }
         let (mut active, mut removed, mut prev) = (0, 0, 0);
         let mut out = Vec::new();
-        for (p, (delta, sub)) in events {
+        for (p, delta) in events {
             if removed > 0 && active == 0 && p > prev {
                 out.push((prev, p - prev));
             }
-            active += delta;
-            removed += sub;
+            active += delta.shared + delta.private;
+            removed += delta.removed;
             prev = p;
         }
         Ok(out)
@@ -81,12 +106,17 @@ impl Owners {
         let mut records = Vec::new();
         let mut n = 0i64;
         let mut prev = base;
-        for (&p, &d) in self.changes.range(..last) {
+        // Include the group end to close a shared run ending on its last block.
+        for (&p, &d) in self
+            .changes
+            .range(..last)
+            .chain(core::iter::once((&last, &0)))
+        {
             if p < base {
                 n += d;
                 continue;
             }
-            if d == 0 {
+            if d == 0 && p != last {
                 continue;
             }
             if n > 1 && p > prev {
@@ -96,11 +126,6 @@ impl Owners {
             }
             n += d;
             prev = p;
-        }
-        if n > 1 && last > prev {
-            records.extend_from_slice(&((prev - base) as u32).to_be_bytes());
-            records.extend_from_slice(&((last - prev) as u32).to_be_bytes());
-            records.extend_from_slice(&(n as u32).to_be_bytes());
         }
         Ok(records)
     }
@@ -112,104 +137,119 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     pub(super) fn rmap_enabled(&self) -> bool {
         self.sb.features_ro_compat & XFS_SB_FEAT_RO_COMPAT_RMAPBT != 0
     }
+    pub(super) fn chunk_inodes(
+        &self,
+        ag: &AgState,
+        chunk: InobtRec,
+    ) -> impl Iterator<Item = Result<RawDinode>> + '_ {
+        let base = u64::from(ag.seqno) << (self.agblklog + self.inopblog);
+        (0..INODE_CHUNK_SIZE)
+            .filter(move |bit| chunk.free_bitmap & (1u64 << bit) == 0)
+            .map(move |bit| self.read_inode(base + u64::from(chunk.startino + bit)))
+    }
+
     pub(super) fn ownership(&self) -> Result<Owners> {
-        let mut o = Owners {
+        let mut owners = Owners {
             maps: alloc::vec![Vec::new();self.ags.len()],
             ..Default::default()
         };
-        let shift = self.agblklog;
         for ag in &self.ags {
-            let base = u64::from(ag.seqno) << shift;
-            for r in &ag.inobt_recs {
-                for half in 0..2 {
-                    match (r.holemask >> (half * 8)) & 0xff {
-                        0 => o.add(
-                            shift,
-                            Extent {
-                                state: ExtentState::Normal,
-                                start_off: 0,
-                                start_block: base + u64::from(r.startino / 8) + 4 * half,
-                                block_count: 4,
-                            },
-                            INODES,
-                            0,
-                            false,
-                        )?,
-                        0xff => (),
-                        _ => return Err(XfsError::UnsupportedVersion),
-                    }
-                }
-                for bit in 0..64 {
-                    if r.free_bitmap & (1 << bit) != 0 {
-                        continue;
-                    }
-                    let ino = (base << 3) + u64::from(r.startino + bit);
-                    let di = self.read_inode(ino)?;
-                    if di.mode == 0 || di.shared && !self.shared_enabled() {
-                        return Err(XfsError::UnsupportedVersion);
-                    }
-                    if di.format == 0 || di.realtime {
-                        if let Some(e) = di.attr_mapping()? {
-                            o.add(shift, e, ino, ATTR, false)?;
-                        }
-                        continue;
-                    }
-                    for e in self.load_data_extents(&di)? {
-                        let flags = if e.state == ExtentState::Normal {
-                            0
-                        } else {
-                            UNWRITTEN
-                        };
-                        o.add(
-                            shift,
-                            e,
-                            ino,
-                            flags,
-                            di.ftype() == FileType::Regular && flags == 0 && di.shared,
-                        )?;
-                    }
-                    for block in self.map_blocks(&di)? {
-                        o.add(
-                            shift,
-                            Extent {
-                                state: ExtentState::Normal,
-                                start_off: 0,
-                                start_block: block,
-                                block_count: 1,
-                            },
-                            ino,
-                            BMBT,
-                            false,
-                        )?;
-                    }
-                    if let Some(e) = di.attr_mapping()? {
-                        o.add(shift, e, ino, ATTR, false)?;
-                    }
+            let base = u64::from(ag.seqno) << self.agblklog;
+            for &chunk in &ag.inobt_recs {
+                owners.add_chunk(self.agblklog, base, chunk)?;
+                for inode in self.chunk_inodes(ag, chunk) {
+                    self.record_inode(&mut owners, &inode?)?;
                 }
             }
         }
-        // Unshared mappings may not intersect each other or any shared data.
-        let mut events = o.changes.clone();
-        let mut unique = BTreeMap::<u64, i64>::new();
-        for &(start, end) in &o.unique {
-            *unique.entry(start).or_default() += 1;
-            *unique.entry(end).or_default() -= 1;
-            events.entry(start).or_default();
-            events.entry(end).or_default();
+        owners.check_exclusive()?;
+        Ok(owners)
+    }
+
+    fn record_inode(&self, owners: &mut Owners, di: &RawDinode) -> Result<()> {
+        if di.mode == 0 || di.shared && !self.shared_enabled() {
+            return Err(XfsError::UnsupportedVersion);
         }
-        let (mut shared, mut private) = (0, 0);
-        for (p, d) in events {
-            shared += d;
-            private += unique.get(&p).copied().unwrap_or(0);
-            if private > 1 || (private > 0 && shared > 0) {
-                return Err(XfsError::ExtentOverlap);
-            }
+        // Device and realtime data do not occupy blocks on the data volume.
+        // Their attribute forks still do.
+        self.record_data(owners, di)?;
+        if let Some(e) = di.attr_mapping()? {
+            owners.add(self.agblklog, e, di.ino, ATTR, false)?;
         }
-        Ok(o)
+        Ok(())
+    }
+
+    fn record_data(&self, owners: &mut Owners, di: &RawDinode) -> Result<()> {
+        if di.format == 0 || di.realtime {
+            return Ok(());
+        }
+        for e in self.load_data_extents(di)? {
+            owners.add_data(self.agblklog, di, e)?;
+        }
+        for block in self.map_blocks(di)? {
+            owners.add_metadata(self.agblklog, block, 1, di.ino, BMBT)?;
+        }
+        Ok(())
     }
 }
 
 impl Owners {
+    fn add_data(&mut self, shift: u8, di: &RawDinode, e: Extent) -> Result<()> {
+        let flags = match e.state {
+            ExtentState::Normal => 0,
+            ExtentState::Unwritten => UNWRITTEN,
+        };
+        let shared = di.ftype() == FileType::Regular && di.shared && flags == 0;
+        self.add(shift, e, di.ino, flags, shared)
+    }
+
+    fn add_metadata(
+        &mut self,
+        shift: u8,
+        start_block: u64,
+        block_count: u32,
+        owner: u64,
+        flags: u64,
+    ) -> Result<()> {
+        let extent = Extent {
+            state: ExtentState::Normal,
+            start_off: 0,
+            start_block,
+            block_count,
+        };
+        self.add(shift, extent, owner, flags, false)
+    }
+
+    fn add_chunk(&mut self, shift: u8, base: u64, chunk: InobtRec) -> Result<()> {
+        for half in 0..2 {
+            match (chunk.holemask >> (half * 8)) & 0xff {
+                0 => self.add_metadata(
+                    shift,
+                    base + u64::from(chunk.startino / 8) + 4 * half,
+                    4,
+                    INODES,
+                    0,
+                )?,
+                0xff => (),
+                _ => return Err(XfsError::UnsupportedVersion),
+            }
+        }
+        Ok(())
+    }
+
+    // Unshared mappings may not intersect each other or any shared data.
+    fn check_exclusive(&self) -> Result<()> {
+        let (mut shared, mut private) = (0, 0);
+        for delta in self.boundaries().into_values() {
+            shared += delta.shared;
+            private += delta.private;
+            if private > 1 || (private > 0 && shared > 0) {
+                return Err(XfsError::ExtentOverlap);
+            }
+        }
+        Ok(())
+    }
+
     // Reject metadata, free and journal blocks claimed by an inode. Check
     // disjointness of the reserved intervals themselves before binary search.
     pub(super) fn check_reserved(
@@ -279,6 +319,10 @@ impl Owners {
             };
             add(b, 1, owner);
         }
+        Self::encode_reverse(list)
+    }
+
+    fn encode_reverse(mut list: Vec<Mapping>) -> Result<Vec<u8>> {
         list.sort_unstable_by_key(|r| {
             (
                 r.owner,
@@ -290,13 +334,7 @@ impl Owners {
         let mut merged = Vec::<Mapping>::new();
         for r in list {
             if let Some(last) = merged.last_mut()
-                && last.owner == r.owner
-                && last.start.checked_add(last.len) == Some(r.start)
-                && if r.owner >> 63 != 0 || r.offset & BMBT != 0 {
-                    last.offset == r.offset
-                } else {
-                    last.offset + u64::from(last.len) == r.offset
-                }
+                && last.continues(&r)
             {
                 last.len = last.len.checked_add(r.len).ok_or(XfsError::Overflow)?;
             } else {
@@ -316,3 +354,6 @@ impl Owners {
 }
 
 mod deferred;
+
+#[cfg(test)]
+mod tests;

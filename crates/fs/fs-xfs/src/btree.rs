@@ -1,9 +1,12 @@
 //! On-disk XFS v5 B+tree codecs (`bnobt`, `cntbt`, `inobt`, `finobt`, `bmbt`) with CRC32C.
 
 use crate::XfsError;
+use crate::block_dev::XfsBlockDevice;
 use crate::crc32c::{xfs_check_crc, xfs_write_crc};
 use crate::extent::Extent;
+use crate::sb::{Superblock, XFS_MAX_BLOCKSIZE, XFS_MIN_BLOCKSIZE};
 use crate::sb::{read_be_u16, read_be_u32, read_be_u64};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 /// XFS v5 `bnobt` CRC block magic (`"AB3B"`).
@@ -207,22 +210,76 @@ impl ShortBtreeHeader {
     }
 }
 
-fn short_leaf<const WIDTH: usize>(
+// All unused space, including reserved header bytes, is covered by the CRC.
+fn btree_block(blocksize: usize) -> Vec<u8> {
+    alloc::vec![0; blocksize]
+}
+
+// A short tree uses different widths for leaf records and internal keys.
+trait ShortRecord: Sized {
+    const WIDTH: usize;
+    const KEY_WIDTH: usize;
+    fn write(&self, dst: &mut [u8]);
+    fn read(src: &[u8]) -> Self;
+}
+
+impl ShortRecord for AllocRec {
+    const WIDTH: usize = 8;
+    const KEY_WIDTH: usize = 8;
+
+    fn write(&self, dst: &mut [u8]) {
+        dst[..4].copy_from_slice(&self.startblock.to_be_bytes());
+        dst[4..].copy_from_slice(&self.blockcount.to_be_bytes());
+    }
+
+    fn read(src: &[u8]) -> Self {
+        Self {
+            startblock: read_be_u32(src, 0),
+            blockcount: read_be_u32(src, 4),
+        }
+    }
+}
+
+impl ShortRecord for InobtRec {
+    const WIDTH: usize = 16;
+    const KEY_WIDTH: usize = 4;
+
+    fn write(&self, dst: &mut [u8]) {
+        dst[..4].copy_from_slice(&self.startino.to_be_bytes());
+        dst[4..6].copy_from_slice(&self.holemask.to_be_bytes());
+        dst[6] = self.count;
+        dst[7] = self.freecount;
+        dst[8..].copy_from_slice(&self.free_bitmap.to_be_bytes());
+    }
+
+    fn read(src: &[u8]) -> Self {
+        Self {
+            startino: read_be_u32(src, 0),
+            holemask: read_be_u16(src, 4),
+            count: src[6],
+            freecount: src[7],
+            free_bitmap: read_be_u64(src, 8),
+        }
+    }
+}
+
+fn short_leaf<R: ShortRecord>(
     blocksize: usize,
     magic: u32,
     blkno: u64,
     lsn: u64,
     uuid: [u8; 16],
     agno: u32,
-    count: usize,
+    recs: &[R],
 ) -> Result<Vec<u8>, XfsError> {
+    let count = recs.len();
     let needed = XFS_BTREE_SBLOCK_CRC_LEN
-        .checked_add(count.checked_mul(WIDTH).ok_or(XfsError::Overflow)?)
+        .checked_add(count.checked_mul(R::WIDTH).ok_or(XfsError::Overflow)?)
         .ok_or(XfsError::Overflow)?;
     if needed > blocksize || count > u16::MAX as usize {
         return Err(XfsError::NoSpace);
     }
-    let mut buf = alloc::vec![0u8; blocksize];
+    let mut buf = btree_block(blocksize);
     let hdr = ShortBtreeHeader {
         magic,
         level: 0,
@@ -235,125 +292,32 @@ fn short_leaf<const WIDTH: usize>(
         owner: agno,
     };
     hdr.write_into(&mut buf);
+    let slots = buf[XFS_BTREE_SBLOCK_CRC_LEN..needed].chunks_exact_mut(R::WIDTH);
+    for (rec, slot) in recs.iter().zip(slots) {
+        rec.write(slot);
+    }
+    if !xfs_write_crc(&mut buf, XFS_BTREE_SBLOCK_CRC_OFFSET) {
+        return Err(XfsError::InvalidGeometry);
+    }
     Ok(buf)
 }
 
-fn leaf_count(
+fn decode_short_leaf<R: ShortRecord>(
     buf: &[u8],
     magic: u32,
     agno: u32,
     uuid: &[u8; 16],
-    width: usize,
-) -> Result<usize, XfsError> {
+) -> Result<Vec<R>, XfsError> {
     let hdr = ShortBtreeHeader::decode_and_verify(buf, magic, agno, uuid)?;
     if hdr.level != 0 {
         return Err(XfsError::InvalidGeometry);
     }
-    let n = usize::from(hdr.numrecs);
-    if n > (buf.len() - XFS_BTREE_SBLOCK_CRC_LEN) / width {
+    let count = usize::from(hdr.numrecs);
+    let slots = buf[XFS_BTREE_SBLOCK_CRC_LEN..].chunks_exact(R::WIDTH);
+    if count > slots.len() {
         return Err(XfsError::BufferTooShort);
     }
-    Ok(n)
-}
-
-/// Encodes a leaf `bnobt` (`AB3B`) or `cntbt` (`AB3C`) block with CRC32C.
-///
-/// # Errors
-/// Returns [`XfsError::NoSpace`] if `recs` exceeds `blocksize`.
-pub fn encode_alloc_btree_leaf(
-    blocksize: usize,
-    magic: u32,
-    blkno: u64,
-    lsn: u64,
-    uuid: [u8; 16],
-    agno: u32,
-    recs: &[AllocRec],
-) -> Result<Vec<u8>, XfsError> {
-    let mut buf = short_leaf::<8>(blocksize, magic, blkno, lsn, uuid, agno, recs.len())?;
-    for (i, rec) in recs.iter().enumerate() {
-        let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 8;
-        buf[off..off + 4].copy_from_slice(&rec.startblock.to_be_bytes());
-        buf[off + 4..off + 8].copy_from_slice(&rec.blockcount.to_be_bytes());
-    }
-    if !xfs_write_crc(&mut buf, XFS_BTREE_SBLOCK_CRC_OFFSET) {
-        return Err(XfsError::InvalidGeometry);
-    }
-    Ok(buf)
-}
-
-/// Decodes and verifies a leaf `bnobt` or `cntbt` block.
-///
-/// # Errors
-/// Returns [`XfsError`] if CRC, magic, owner, UUID, or record bounds fail.
-pub fn decode_alloc_btree_leaf(
-    buf: &[u8],
-    expected_magic: u32,
-    expected_agno: u32,
-    expected_uuid: &[u8; 16],
-) -> Result<Vec<AllocRec>, XfsError> {
-    let count = leaf_count(buf, expected_magic, expected_agno, expected_uuid, 8)?;
-    let mut recs = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 8;
-        recs.push(AllocRec {
-            startblock: read_be_u32(buf, off),
-            blockcount: read_be_u32(buf, off + 4),
-        });
-    }
-    Ok(recs)
-}
-
-/// Encodes a leaf `inobt` (`IAB3`) or `finobt` (`FIB3`) block with CRC32C.
-///
-/// # Errors
-/// Returns [`XfsError::NoSpace`] if `recs` exceeds `blocksize`.
-pub fn encode_inobt_leaf(
-    blocksize: usize,
-    magic: u32,
-    blkno: u64,
-    lsn: u64,
-    uuid: [u8; 16],
-    agno: u32,
-    recs: &[InobtRec],
-) -> Result<Vec<u8>, XfsError> {
-    let mut buf = short_leaf::<16>(blocksize, magic, blkno, lsn, uuid, agno, recs.len())?;
-    for (i, rec) in recs.iter().enumerate() {
-        let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 16;
-        buf[off..off + 4].copy_from_slice(&rec.startino.to_be_bytes());
-        buf[off + 4..off + 6].copy_from_slice(&rec.holemask.to_be_bytes());
-        buf[off + 6] = rec.count;
-        buf[off + 7] = rec.freecount;
-        buf[off + 8..off + 16].copy_from_slice(&rec.free_bitmap.to_be_bytes());
-    }
-    if !xfs_write_crc(&mut buf, XFS_BTREE_SBLOCK_CRC_OFFSET) {
-        return Err(XfsError::InvalidGeometry);
-    }
-    Ok(buf)
-}
-
-/// Decodes and verifies a leaf `inobt` or `finobt` block.
-///
-/// # Errors
-/// Returns [`XfsError`] if CRC, magic, owner, UUID, or record bounds fail.
-pub fn decode_inobt_leaf(
-    buf: &[u8],
-    expected_magic: u32,
-    expected_agno: u32,
-    expected_uuid: &[u8; 16],
-) -> Result<Vec<InobtRec>, XfsError> {
-    let count = leaf_count(buf, expected_magic, expected_agno, expected_uuid, 16)?;
-    let mut recs = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = XFS_BTREE_SBLOCK_CRC_LEN + i * 16;
-        recs.push(InobtRec {
-            startino: read_be_u32(buf, off),
-            holemask: read_be_u16(buf, off + 4),
-            count: buf[off + 6],
-            freecount: buf[off + 7],
-            free_bitmap: read_be_u64(buf, off + 8),
-        });
-    }
-    Ok(recs)
+    Ok(slots.take(count).map(R::read).collect())
 }
 
 /// Encodes a leaf `bmbt` (`BMA3`) long-form B+tree block with CRC32C.
@@ -374,7 +338,7 @@ pub fn encode_bmbt_leaf(
     if needed > blocksize || extents.len() > u16::MAX as usize {
         return Err(XfsError::NoSpace);
     }
-    let mut buf = alloc::vec![0u8; blocksize];
+    let mut buf = btree_block(blocksize);
     buf[0..4].copy_from_slice(&XFS_BMAP_CRC_MAGIC.to_be_bytes());
     buf[4..6].copy_from_slice(&0u16.to_be_bytes()); // level = 0
     buf[6..8].copy_from_slice(&(extents.len() as u16).to_be_bytes());
@@ -460,6 +424,14 @@ struct BmbtChild {
     fsb: u64,
 }
 
+// Every pending subtree must contribute at least one of the inode's extents.
+fn check_bmbt_count(count: usize, pending: usize, remaining: usize) -> Result<(), XfsError> {
+    if count == 0 || count + pending > remaining {
+        return Err(XfsError::InvalidGeometry);
+    }
+    Ok(())
+}
+
 fn push_bmbt_children(
     pending: &mut Vec<BmbtChild>,
     slots: &[u8],
@@ -470,7 +442,8 @@ fn push_bmbt_children(
 ) -> Result<(), XfsError> {
     // Both bmdr and BMA3 place pointers after *all* available key slots.
     let capacity = slots.len() / 16;
-    if count == 0 || count > capacity || pending.len() + count > remaining {
+    check_bmbt_count(count, pending.len(), remaining)?;
+    if count > capacity {
         return Err(XfsError::InvalidGeometry);
     }
     if parent_key.is_some_and(|key| key != read_be_u64(slots, 0)) {
@@ -494,9 +467,9 @@ fn push_bmbt_children(
 }
 
 /// Reads the complete data-fork BMBT without modifying any on-disk blocks.
-pub(crate) fn read_bmbt<D: crate::block_dev::XfsBlockDevice>(
+pub(crate) fn read_bmbt<D: XfsBlockDevice>(
     dev: &D,
-    sb: &crate::sb::Superblock,
+    sb: &Superblock,
     agblklog: u8,
     root: &[u8],
     ino: u64,
@@ -506,72 +479,30 @@ pub(crate) fn read_bmbt<D: crate::block_dev::XfsBlockDevice>(
     walk_bmbt(dev, sb, agblklog, root, ino, uuid, nextents).map(|(exts, _)| exts)
 }
 
-pub(crate) fn walk_bmbt<D: crate::block_dev::XfsBlockDevice>(
+pub(crate) fn walk_bmbt<D: XfsBlockDevice>(
     dev: &D,
-    sb: &crate::sb::Superblock,
+    sb: &Superblock,
     agblklog: u8,
     root: &[u8],
     ino: u64,
     uuid: &[u8; 16],
     nextents: u32,
 ) -> Result<(Vec<Extent>, Vec<u64>), XfsError> {
-    if root.len() < 4 {
-        return Err(XfsError::BufferTooShort);
-    }
-    let level = read_be_u16(root, 0);
-    if !(1..XFS_BTREE_MAXLEVELS).contains(&level)
-        || sb.agblocks < 2
-        || u32::from(agblklog) != 32 - (sb.agblocks - 1).leading_zeros()
-        || !sb.blocksize.is_power_of_two()
-        || !(crate::sb::XFS_MIN_BLOCKSIZE..=crate::sb::XFS_MAX_BLOCKSIZE).contains(&sb.blocksize)
-    {
-        return Err(XfsError::InvalidGeometry);
-    }
-    // An XFS fsblock encodes (AG number, AG block). Padding between
-    // non-power-of-two AGs is not addressable, and the final AG can be short.
-    let byte_offset = |fsb: u64, blocks: u32| -> Result<u64, XfsError> {
-        let ag = fsb >> agblklog;
-        let rel = fsb & ((1u64 << agblklog) - 1);
-        let width = u64::from(sb.agblocks);
-        let len = u64::from(blocks);
-        if ag >= u64::from(sb.agcount) || rel == 0 || rel + len > width {
-            return Err(XfsError::InvalidGeometry);
-        }
-        let start = ag * width + rel;
-        if start + len > sb.dblocks {
-            return Err(XfsError::InvalidGeometry);
-        }
-        let bs = u64::from(sb.blocksize);
-        let end = (start + len).checked_mul(bs).ok_or(XfsError::Overflow)?;
-        if end > dev.size_bytes() {
-            return Err(XfsError::InvalidGeometry);
-        }
-        Ok(start * bs)
+    let reader = BmbtReader {
+        dev,
+        sb,
+        agblklog,
+        ino,
+        uuid,
     };
     let expected = nextents as usize;
-    let mut pending = Vec::new();
-    push_bmbt_children(
-        &mut pending,
-        &root[4..],
-        usize::from(read_be_u16(root, 2)),
-        level,
-        None,
-        expected,
-    )?;
-    let mut visited = alloc::collections::BTreeSet::new();
-    let mut buf = alloc::vec![0; sb.blocksize as usize];
+    let mut pending = reader.root_children(root, expected)?;
+    let mut visited = BTreeSet::new();
+    let mut buf = btree_block(sb.blocksize as usize);
     let mut out = Vec::new();
     let mut logical_end = 0;
     while let Some(child) = pending.pop() {
-        let offset = byte_offset(child.fsb, 1)?;
-        if !visited.insert(child.fsb) {
-            return Err(XfsError::InvalidGeometry);
-        }
-        dev.read_bytes(offset, &mut buf)?;
-        verify_bmbt_header(&buf, child.level, ino, uuid)?;
-        if read_be_u64(&buf, 24) != offset / 512 {
-            return Err(XfsError::InvalidGeometry);
-        }
+        reader.read_child(&child, &mut visited, &mut buf)?;
         let count = usize::from(read_be_u16(&buf, 6));
         let remaining = expected - out.len();
         if child.level > 0 {
@@ -583,31 +514,120 @@ pub(crate) fn walk_bmbt<D: crate::block_dev::XfsBlockDevice>(
                 Some(child.key),
                 remaining,
             )?;
-            continue;
-        }
-        if count == 0 || count + pending.len() > remaining {
-            return Err(XfsError::InvalidGeometry);
-        }
-        let leaf = decode_bmbt_records(&buf)?;
-        if leaf[0].start_off != child.key {
-            return Err(XfsError::InvalidGeometry);
-        }
-        for extent in leaf {
-            byte_offset(extent.start_block, extent.block_count)?;
-            if extent.start_off < logical_end {
-                return Err(XfsError::ExtentOverlap);
-            }
-            logical_end = extent.start_off + u64::from(extent.block_count);
-            if logical_end > 1u64 << 54 {
-                return Err(XfsError::InvalidGeometry);
-            }
-            out.push(extent);
+        } else {
+            check_bmbt_count(count, pending.len(), remaining)?;
+            reader.append_leaf(&buf, child.key, &mut out, &mut logical_end)?;
         }
     }
     if out.len() != expected {
         return Err(XfsError::InvalidGeometry);
     }
     Ok((out, visited.into_iter().collect()))
+}
+
+struct BmbtReader<'a, D> {
+    dev: &'a D,
+    sb: &'a Superblock,
+    agblklog: u8,
+    ino: u64,
+    uuid: &'a [u8; 16],
+}
+
+impl<D: XfsBlockDevice> BmbtReader<'_, D> {
+    fn root_children(&self, root: &[u8], expected: usize) -> Result<Vec<BmbtChild>, XfsError> {
+        if root.len() < 4 {
+            return Err(XfsError::BufferTooShort);
+        }
+        let level = read_be_u16(root, 0);
+        if !(1..XFS_BTREE_MAXLEVELS).contains(&level) {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let sb = self.sb;
+        if sb.agblocks < 2 || u32::from(self.agblklog) != 32 - (sb.agblocks - 1).leading_zeros() {
+            return Err(XfsError::InvalidGeometry);
+        }
+        if !sb.blocksize.is_power_of_two()
+            || !(XFS_MIN_BLOCKSIZE..=XFS_MAX_BLOCKSIZE).contains(&sb.blocksize)
+        {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let mut pending = Vec::new();
+        push_bmbt_children(
+            &mut pending,
+            &root[4..],
+            usize::from(read_be_u16(root, 2)),
+            level,
+            None,
+            expected,
+        )?;
+        Ok(pending)
+    }
+
+    // An XFS fsblock encodes (AG number, AG block). Padding between
+    // non-power-of-two AGs is not addressable, and the final AG can be short.
+    fn byte_offset(&self, fsb: u64, blocks: u32) -> Result<u64, XfsError> {
+        let ag = fsb >> self.agblklog;
+        let rel = fsb & ((1u64 << self.agblklog) - 1);
+        let width = u64::from(self.sb.agblocks);
+        let len = u64::from(blocks);
+        if ag >= u64::from(self.sb.agcount) || rel == 0 || rel + len > width {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let start = ag * width + rel;
+        let end = start + len;
+        if end > self.sb.dblocks {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let bs = u64::from(self.sb.blocksize);
+        let end_bytes = end.checked_mul(bs).ok_or(XfsError::Overflow)?;
+        if end_bytes > self.dev.size_bytes() {
+            return Err(XfsError::InvalidGeometry);
+        }
+        Ok(start * bs)
+    }
+
+    fn read_child(
+        &self,
+        child: &BmbtChild,
+        visited: &mut BTreeSet<u64>,
+        buf: &mut [u8],
+    ) -> Result<(), XfsError> {
+        let offset = self.byte_offset(child.fsb, 1)?;
+        if !visited.insert(child.fsb) {
+            return Err(XfsError::InvalidGeometry);
+        }
+        self.dev.read_bytes(offset, buf)?;
+        verify_bmbt_header(buf, child.level, self.ino, self.uuid)?;
+        if read_be_u64(buf, 24) != offset / 512 {
+            return Err(XfsError::InvalidGeometry);
+        }
+        Ok(())
+    }
+
+    fn append_leaf(
+        &self,
+        buf: &[u8],
+        key: u64,
+        out: &mut Vec<Extent>,
+        logical_end: &mut u64,
+    ) -> Result<(), XfsError> {
+        let leaf = decode_bmbt_records(buf)?;
+        if leaf[0].start_off != key {
+            return Err(XfsError::InvalidGeometry);
+        }
+        for extent in leaf {
+            self.byte_offset(extent.start_block, extent.block_count)?;
+            if extent.start_off < *logical_end {
+                return Err(XfsError::ExtentOverlap);
+            }
+            *logical_end = extent.start_off + u64::from(extent.block_count);
+            if *logical_end > 1u64 << 54 {
+                return Err(XfsError::InvalidGeometry);
+            }
+            out.push(extent);
+        }
+        Ok(())
+    }
 }
 
 fn short_children(
@@ -634,47 +654,76 @@ fn short_children(
     Ok((hdr.level, children))
 }
 
-/// Decodes a `bnobt`/`cntbt` child pointer list from an internal (level > 0) short-form block.
-///
-/// # Errors
-/// Returns [`XfsError`] if CRC, magic, owner, UUID, or level checks fail.
-pub fn decode_alloc_btree_ptrs(
-    buf: &[u8],
-    expected_magic: u32,
-    expected_agno: u32,
-    expected_uuid: &[u8; 16],
-    blocksize: usize,
-) -> Result<(u16, Vec<u32>), XfsError> {
-    short_children(
-        buf,
-        expected_magic,
-        expected_agno,
-        expected_uuid,
-        blocksize,
-        8,
-    )
+// Keep the public functions monomorphic, including pointer decoders whose
+// return type alone cannot distinguish the two key layouts.
+macro_rules! short_tree_codec {
+    ($record:ty, $encode:ident, $decode:ident, $ptrs:ident, $trees:literal) => {
+        #[doc = concat!("Encodes a ", $trees, " leaf block with CRC32C.")]
+        ///
+        /// # Errors
+        /// Returns [`XfsError::NoSpace`] if the records do not fit.
+        pub fn $encode(
+            blocksize: usize,
+            magic: u32,
+            blkno: u64,
+            lsn: u64,
+            uuid: [u8; 16],
+            agno: u32,
+            recs: &[$record],
+        ) -> Result<Vec<u8>, XfsError> {
+            short_leaf(blocksize, magic, blkno, lsn, uuid, agno, recs)
+        }
+
+        #[doc = concat!("Decodes and verifies a ", $trees, " leaf block.")]
+        ///
+        /// # Errors
+        /// Returns [`XfsError`] if the header or record bounds are invalid.
+        pub fn $decode(
+            buf: &[u8],
+            expected_magic: u32,
+            expected_agno: u32,
+            expected_uuid: &[u8; 16],
+        ) -> Result<Vec<$record>, XfsError> {
+            decode_short_leaf(buf, expected_magic, expected_agno, expected_uuid)
+        }
+
+        #[doc = concat!("Decodes ", $trees, " child pointers from an internal block.")]
+        ///
+        /// # Errors
+        /// Returns [`XfsError`] if the header or pointer bounds are invalid.
+        pub fn $ptrs(
+            buf: &[u8],
+            expected_magic: u32,
+            expected_agno: u32,
+            expected_uuid: &[u8; 16],
+            blocksize: usize,
+        ) -> Result<(u16, Vec<u32>), XfsError> {
+            short_children(
+                buf,
+                expected_magic,
+                expected_agno,
+                expected_uuid,
+                blocksize,
+                <$record>::KEY_WIDTH,
+            )
+        }
+    };
 }
 
-/// Decodes an `inobt`/`finobt` child pointer list from an internal (level > 0) short-form block.
-///
-/// # Errors
-/// Returns [`XfsError`] if CRC, magic, owner, UUID, or level checks fail.
-pub fn decode_inobt_ptrs(
-    buf: &[u8],
-    expected_magic: u32,
-    expected_agno: u32,
-    expected_uuid: &[u8; 16],
-    blocksize: usize,
-) -> Result<(u16, Vec<u32>), XfsError> {
-    short_children(
-        buf,
-        expected_magic,
-        expected_agno,
-        expected_uuid,
-        blocksize,
-        4,
-    )
-}
+short_tree_codec!(
+    AllocRec,
+    encode_alloc_btree_leaf,
+    decode_alloc_btree_leaf,
+    decode_alloc_btree_ptrs,
+    "`bnobt`/`cntbt`"
+);
+short_tree_codec!(
+    InobtRec,
+    encode_inobt_leaf,
+    decode_inobt_leaf,
+    decode_inobt_ptrs,
+    "`inobt`/`finobt`"
+);
 
 /// Pure helper checking that `bnobt` records are strictly sorted and non-overlapping.
 #[must_use]
@@ -761,9 +810,8 @@ mod tests {
 #[cfg(test)]
 mod bmbt_tests {
     use super::*;
-    use crate::block_dev::{MemBlockDevice, XfsBlockDevice};
+    use crate::block_dev::MemBlockDevice;
     use crate::extent::ExtentState;
-    use crate::sb::Superblock;
 
     const UUID: [u8; 16] = [9; 16];
     const INO: u64 = 128;
@@ -798,20 +846,29 @@ mod bmbt_tests {
         dev.write_bytes(block * 1024, &buf).unwrap();
     }
 
+    fn block_data(block: u64, records: &[Extent]) -> Vec<u8> {
+        encode_bmbt_leaf(1024, block * 2, 0, UUID, INO, records).unwrap()
+    }
+
+    fn inode_root<const N: usize>(level: u16, children: &[(u64, u64)]) -> [u8; N] {
+        let mut root = [0; N];
+        branch(&mut root, level, children);
+        root
+    }
+
+    fn leaves() -> [(u64, u64); 2] {
+        // AG 1 starts at physical block 24 but encoded fsblock 32.
+        [(1, 9), (6, 40)]
+    }
+
     fn tree() -> (MemBlockDevice, [u8; 52]) {
         let mut dev = MemBlockDevice::new(44 * 1024);
-        let mut root = [0; 52];
-        branch(&mut root, 2, &[(1, 8)]);
-        let mut node = encode_bmbt_leaf(1024, 16, 0, UUID, INO, &[]).unwrap();
-        // AG 1 starts at physical block 24 but encoded fsblock 32.
-        branch(&mut node, 1, &[(1, 9), (6, 40)]);
+        let root = inode_root(2, &[(1, 8)]);
+        let mut node = block_data(8, &[]);
+        branch(&mut node, 1, &leaves());
         put(&mut dev, 8, node);
         for (block, rec) in [(9, extent(1, 12)), (32, extent(6, 45))] {
-            put(
-                &mut dev,
-                block,
-                encode_bmbt_leaf(1024, block * 2, 0, UUID, INO, &[rec]).unwrap(),
-            );
+            put(&mut dev, block, block_data(block, &[rec]));
         }
         (dev, root)
     }
@@ -829,30 +886,55 @@ mod bmbt_tests {
     fn reads_multilevel_and_single_level_in_file_order() {
         let (dev, mut root) = tree();
         let expected = alloc::vec![extent(1, 12), extent(6, 45)];
+        // The three-slot root has two unused keys before the first pointer.
+        assert_eq!(&root[12..28], &[0; 16]);
+        assert_eq!(read_be_u64(&root, 28), 8);
+        assert_eq!(read_be_u64(&dev.as_slice()[8192..], 32), 0); // bb_lsn
         assert_eq!(read(&dev, &root, 2).unwrap(), expected);
-        branch(&mut root, 1, &[(1, 9), (6, 40)]);
+        branch(&mut root, 1, &leaves());
         assert_eq!(read(&dev, &root, 2).unwrap(), expected);
     }
 
     #[test]
-    fn rejects_bad_levels_count_keys_and_addresses() {
+    fn rejects_bad_levels_and_counts_before_child_io() {
         let (dev, mut root) = tree();
         assert_eq!(read(&dev, &root[..3], 2), Err(XfsError::BufferTooShort));
-        for count in [0, 1, 3] {
-            assert!(read(&dev, &root, count).is_err());
+        // A blank device distinguishes early rejection from visiting a bad child.
+        let blank = MemBlockDevice::new(dev.as_slice().len());
+        for (count, error) in [
+            (0, XfsError::InvalidGeometry),
+            (1, XfsError::BadMagic),
+            (3, XfsError::BadMagic),
+        ] {
+            assert_eq!(read(&blank, &root, count), Err(error));
+            assert_eq!(read(&dev, &root, count), Err(XfsError::InvalidGeometry));
         }
-        for level in [0, 1, 3, XFS_BTREE_MAXLEVELS] {
-            branch(&mut root, level, &[(1, 8)]);
-            assert!(read(&dev, &root, 2).is_err());
+        for level in [0u16, XFS_BTREE_MAXLEVELS] {
+            root[..2].copy_from_slice(&level.to_be_bytes());
+            assert_eq!(read(&blank, &root, 2), Err(XfsError::InvalidGeometry));
         }
+        for level in [1u16, 3] {
+            root[..2].copy_from_slice(&level.to_be_bytes());
+            assert_eq!(read(&blank, &root, 2), Err(XfsError::BadMagic));
+            assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_keys_and_addresses() {
+        let (dev, mut root) = tree();
         for ptr in [0, 24, 52, 64, NULLFSBLOCK] {
-            branch(&mut root, 2, &[(1, ptr)]);
+            root[28..36].copy_from_slice(&ptr.to_be_bytes());
             assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
         }
         branch(&mut root, 2, &[(2, 8)]);
-        assert!(read(&dev, &root, 2).is_err());
-        branch(&mut root, 1, &[(6, 40), (1, 9)]);
-        assert!(read(&dev, &root, 2).is_err());
+        assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
+
+        branch(&mut root, 1, &leaves());
+        let blank = MemBlockDevice::new(dev.as_slice().len());
+        assert_eq!(read(&blank, &root, 2), Err(XfsError::BadMagic));
+        root[4..20].rotate_left(8); // Reverse the two keys without moving the pointers.
+        assert_eq!(read(&blank, &root, 2), Err(XfsError::InvalidGeometry));
     }
 
     #[test]
@@ -867,9 +949,10 @@ mod bmbt_tests {
             put(&mut dev, 8, buf);
             assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
         }
-        for ptr in [8, 9] {
+        // Change just the second pointer in the original 59-slot node.
+        for ptr in [8u64, 9] {
             let mut buf = original.clone();
-            branch(&mut buf, 1, &[(1, 9), (6, ptr)]);
+            buf[552..560].copy_from_slice(&ptr.to_be_bytes());
             put(&mut dev, 8, buf);
             assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
         }
@@ -878,23 +961,20 @@ mod bmbt_tests {
     #[test]
     fn rejects_extent_overrun_and_overlap_between_leaves() {
         let (mut dev, root) = tree();
-        for start in [23, 51] {
-            put(
-                &mut dev,
-                9,
-                encode_bmbt_leaf(1024, 18, 0, UUID, INO, &[extent(1, start)]).unwrap(),
-            );
+        let first = read(&dev, &root, 2).unwrap().remove(0);
+        for start_block in [23, 51] {
+            let rec = Extent {
+                start_block,
+                ..first
+            };
+            put(&mut dev, 9, block_data(9, &[rec]));
             assert_eq!(read(&dev, &root, 2), Err(XfsError::InvalidGeometry));
         }
         let long = Extent {
             block_count: 6,
-            ..extent(1, 12)
+            ..first
         };
-        put(
-            &mut dev,
-            9,
-            encode_bmbt_leaf(1024, 18, 0, UUID, INO, &[long]).unwrap(),
-        );
+        put(&mut dev, 9, block_data(9, &[long]));
         assert_eq!(read(&dev, &root, 2), Err(XfsError::ExtentOverlap));
     }
 }

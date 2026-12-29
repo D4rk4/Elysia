@@ -197,40 +197,35 @@ impl FreeExtentTree {
         if count == 0 {
             return Ok(());
         }
-        for &(rs, rl) in &self.runs {
-            if ranges_overlap(start, count, rs, rl) {
-                return Err(XfsError::ExtentOverlap);
-            }
+        // Disjoint runs have increasing ends. Only the neighbours at the
+        // insertion point can overlap or touch the range being freed.
+        let at = self.runs.partition_point(|&(s, len)| s + len <= start);
+        let left = self.runs[..at].last().copied();
+        let right = self.runs[at..].first().copied();
+        if left
+            .into_iter()
+            .chain(right)
+            .any(|(s, len)| ranges_overlap(start, count, s, len))
+        {
+            return Err(XfsError::ExtentOverlap);
         }
         let end = start.checked_add(count).ok_or(XfsError::Overflow)?;
-        let mut new_start = start;
-        let mut new_end = end;
-        let mut merged = Vec::with_capacity(self.runs.len() + 1);
-        let mut inserted = false;
-
-        for &(rs, rl) in &self.runs {
-            let re = rs + rl;
-            if re < new_start {
-                merged.push((rs, rl));
-            } else if rs > new_end {
-                if !inserted {
-                    merged.push((new_start, new_end - new_start));
-                    inserted = true;
-                }
-                merged.push((rs, rl));
-            } else {
-                if rs < new_start {
-                    new_start = rs;
-                }
-                if re > new_end {
-                    new_end = re;
-                }
-            }
+        let mut replace = at..at;
+        let mut merged = start..end;
+        if let Some((s, len)) = left
+            && s + len == start
+        {
+            replace.start -= 1;
+            merged.start = s;
         }
-        if !inserted {
-            merged.push((new_start, new_end - new_start));
+        if let Some((s, len)) = right
+            && s == end
+        {
+            replace.end += 1;
+            merged.end += len;
         }
-        self.runs = merged;
+        self.runs
+            .splice(replace, [(merged.start, merged.end - merged.start)]);
         Ok(())
     }
 }
@@ -238,6 +233,66 @@ impl FreeExtentTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapping_logical_and_physical_ranges_are_unsafe() {
+        let base = Extent {
+            state: ExtentState::Normal,
+            start_off: 0,
+            start_block: 1,
+            block_count: 1,
+        };
+        let next = Extent {
+            start_off: 1,
+            start_block: 2,
+            ..base
+        };
+        assert!(!has_any_overlap(&[base, next]));
+        assert!(has_any_overlap(&[
+            base,
+            Extent {
+                start_off: u64::MAX,
+                ..next
+            }
+        ]));
+        assert!(has_any_overlap(&[
+            base,
+            Extent {
+                start_block: u64::MAX,
+                ..next
+            }
+        ]));
+    }
+
+    #[test]
+    fn free_merges_both_neighbours_without_changing_other_runs() {
+        let mut tree = FreeExtentTree::new(30, 3);
+        for (start, len) in [(50, 5), (10, 4), (20, 2), (25, 2)] {
+            tree.free(start, len).unwrap();
+        }
+        assert_eq!(tree.runs(), &[(10, 4), (20, 2), (25, 2), (30, 3), (50, 5)]);
+        let original = tree.clone();
+        for (start, len) in [(19, 2), (21, 2), (20, 2), (22, 4), (9, 47)] {
+            assert_eq!(tree.free(start, len), Err(XfsError::ExtentOverlap));
+            assert_eq!(tree, original);
+        }
+        tree.free(22, 3).unwrap();
+        tree.free(27, 1).unwrap();
+        tree.free(29, 1).unwrap();
+        tree.free(51, 0).unwrap();
+        assert_eq!(tree.runs(), &[(10, 4), (20, 8), (29, 4), (50, 5)]);
+        assert_eq!(tree.free_blocks(), 21);
+    }
+
+    #[test]
+    fn free_at_the_last_representable_endpoint() {
+        let mut tree = FreeExtentTree::new(0, 0);
+        assert_eq!(tree.free(u64::MAX, 1), Err(XfsError::Overflow));
+        tree.free(u64::MAX - 2, 2).unwrap();
+        tree.free(u64::MAX - 3, 1).unwrap();
+        assert_eq!(tree.free(u64::MAX, 1), Err(XfsError::ExtentOverlap));
+        assert_eq!(tree.runs(), &[(u64::MAX - 3, 3)]);
+    }
 
     #[test]
     fn bmbt_rec_roundtrip_and_allocator_coalesce() {

@@ -1422,3 +1422,142 @@ fn attribute_tree_remote_data_links_and_collapse() {
     assert_eq!(fs.view().unwrap().statfs().fdblocks, before);
     assert!(fs.view().unwrap().listxattr(ino).unwrap().is_empty());
 }
+
+#[test]
+fn rename_checks_source_and_exclusive_alias_before_mutating() {
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let r = v.view().unwrap().superblock().rootino;
+    let (a, d) = v
+        .transaction(|e| {
+            let a = e.create(r, "source", 0o7777)?;
+            let d = e.mkdir(r, "dir", 0o755)?;
+            e.link(a, d, "alias")?;
+            e.link(a, r, "alias")?;
+            Ok((a, d))
+        })
+        .unwrap();
+    assert_eq!(
+        v.transaction(|e| e.rename(r, "missing", r, "missing", false)),
+        Err(XfsError::NotFound)
+    );
+    for (p, name) in [(d, "alias"), (r, "alias"), (r, "source")] {
+        assert_eq!(
+            v.transaction(|e| e.rename(r, "source", p, name, true)),
+            Err(XfsError::AlreadyExists)
+        );
+        v.transaction(|e| e.rename(r, "source", p, name, false))
+            .unwrap();
+        assert_eq!(v.view().unwrap().lookup(p, name).unwrap(), a);
+    }
+    let v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    let fs = v.view().unwrap();
+    assert_eq!(fs.lookup(r, "source").unwrap(), a);
+    assert_eq!(fs.getattr(a).unwrap().nlink, 3);
+    assert_eq!(fs.getattr(a).unwrap().mode, 0o107777);
+    assert_eq!(fs.getattr(d).unwrap().mode, 0o040755);
+}
+
+#[test]
+fn format_rejects_log_size_that_would_wrap_group_geometry() {
+    let mut device = trace();
+    let unchanged = device.dev.as_slice().to_vec();
+    let result = DiskXfs::format(&mut device, 4096, 512, 1, 128, u32::MAX);
+    assert!(matches!(result, Err(XfsError::InvalidGeometry)));
+    assert_eq!(device.dev.as_slice(), unchanged);
+    assert!(device.writes.is_empty());
+}
+
+#[test]
+fn punch_across_partial_blocks_preserves_edges_and_holes_after_remount() {
+    const BS: usize = 4096;
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let original = vec![0x5c; BS * 4];
+    let ino = v
+        .transaction(|e| {
+            let id = e.create(root, "intervals", 0o600)?;
+            e.write(id, 0, &original)?;
+            Ok(id)
+        })
+        .unwrap();
+    let mut expected = original;
+    for (start, end, blocks) in [
+        (0, 1, 0),
+        (7, 12, 0),
+        (BS - 1, BS + 1, 0),
+        (BS + 1, BS * 3 + 9, 1),
+        (BS, BS * 3, 1),
+    ] {
+        assert_eq!(
+            v.transaction(|e| e.punch_hole(ino, start as u64, (end - start) as u64))
+                .unwrap(),
+            blocks
+        );
+        expected[start..end].fill(0);
+        v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+        let fs = v.view().unwrap();
+        assert_eq!(fs.read(ino, 0, 4 * BS).unwrap(), expected);
+        fs.fsck_invariants().unwrap();
+    }
+}
+
+#[test]
+fn forbidden_builder_access_aborts_even_when_caller_discards_error() {
+    let mut t = trace();
+    let result = DiskXfs::populate_classic_image(&mut t, |edit| {
+        let root = edit.superblock().rootino;
+        assert_eq!(edit.write(root, 0, b"x"), Err(XfsError::InvalidGeometry));
+        Ok(())
+    });
+    assert!(matches!(result, Err(XfsError::InvalidGeometry)));
+    assert!(t.writes.is_empty() && t.barriers.is_empty());
+}
+
+#[test]
+fn unmount_releases_all_pins_on_unlinked_inode_before_returning_device() {
+    let mut volume = RootVolume::mount(trace().dev).unwrap();
+    let root = volume.view().unwrap().superblock().rootino;
+    let before = volume.view().unwrap().statfs();
+    let ino = volume
+        .transaction(|e| {
+            let ino = e.create(root, "held", 0o644)?;
+            e.write(ino, 0, b"held")?;
+            Ok(ino)
+        })
+        .unwrap();
+    volume.pin(ino).unwrap();
+    volume.pin(ino).unwrap();
+    volume.transaction(|e| e.unlink(root, "held")).unwrap();
+    assert_eq!(volume.view().unwrap().read(ino, 0, 4).unwrap(), b"held");
+    let fs = DiskXfs::mount(volume.unmount().unwrap()).unwrap();
+    assert_eq!(fs.statfs().fdblocks, before.fdblocks);
+    assert_eq!(fs.statfs().ifree, before.ifree);
+    assert_eq!(fs.lookup(root, "held"), Err(XfsError::NotFound));
+    fs.fsck_invariants().unwrap();
+}
+
+#[test]
+fn bigtime_conversion_survives_metadata_update_and_remount() {
+    let mut img = trace().dev.into_inner();
+    for off in [0, 128 * 4096] {
+        let sb = &mut img[off..off + 512];
+        sb[219] |= 8;
+        assert!(fs_xfs::crc32c::xfs_write_crc(sb, 224));
+    }
+    let mut volume = RootVolume::mount(MemBlockDevice::from_vec(img)).unwrap();
+    let root = volume.view().unwrap().superblock().rootino;
+    let ino = volume
+        .transaction(|e| e.create(root, "future", 0o644))
+        .unwrap();
+    let future = (4_000_000_000, 999_999_999);
+    volume
+        .transaction(|e| e.set_times(ino, Some((-1, 123)), Some(future), None))
+        .unwrap();
+    volume
+        .transaction(|e| e.setattr(ino, Some(0o600), None, None))
+        .unwrap();
+    let fs = DiskXfs::mount(volume.unmount().unwrap()).unwrap();
+    let attr = fs.getattr(ino).unwrap();
+    assert_eq!((attr.mtime_sec, attr.mtime_nsec), future);
+    assert_eq!((attr.atime_sec, attr.atime_nsec), (-1, 123));
+}

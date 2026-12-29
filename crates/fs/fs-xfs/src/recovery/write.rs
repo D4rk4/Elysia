@@ -126,11 +126,19 @@ fn buffer_type(data: &[u8]) -> Result<u16> {
         b"XAGF" => Ok(5),
         b"XAFL" => Ok(6),
         b"XAGI" => Ok(7),
+        b"XFSB" => Ok(18),
+        _ if data.starts_with(b"IN") => Ok(8),
+        _ => directory_buffer_type(data),
+    }
+}
+
+// Directory data and free-space blocks use a 32-bit magic at byte 0.
+// Directory and attribute index blocks use a 16-bit magic at byte 8.
+fn directory_buffer_type(data: &[u8]) -> Result<u16> {
+    match &data[..4] {
         b"XDB3" => Ok(10),
         b"XDD3" => Ok(11),
         b"XDF3" => Ok(12),
-        b"XFSB" => Ok(18),
-        _ if data.starts_with(b"IN") => Ok(8),
         _ if data[8..10] == [0x3d, 0xf1] => Ok(13),
         _ if data[8..10] == [0x3d, 0xff] => Ok(14),
         _ if data[8..10] == [0x3e, 0xbe] => Ok(15),
@@ -139,7 +147,7 @@ fn buffer_type(data: &[u8]) -> Result<u16> {
     }
 }
 
-fn buffer_format(offset: u64, data: &[u8], kind: u16) -> Result<Vec<u8>> {
+fn buffer_format(offset: u64, data: &[u8], kind: u16) -> Vec<u8> {
     let chunks = data.len() / 128;
     let words = chunks.div_ceil(32);
     let mut f = vec![0; 20 + 4 * words];
@@ -157,7 +165,28 @@ fn buffer_format(offset: u64, data: &[u8], kind: u16) -> Result<Vec<u8>> {
     for i in 0..chunks {
         f[20 + i / 8] |= 1 << (i % 8);
     }
-    Ok(f)
+    f
+}
+
+fn initial_unmount(first: &[u8; 1024], uuid: [u8; 16]) -> bool {
+    read_be_u32(first, 0) == crate::xlog::XLOG_NATIVE_HEADER_MAGIC
+        && read_be_u32(first, 4) == 1
+        && read_be_u32(first, 12) == 512
+        && read_be_u32(first, 20) == 0
+        && read_be_u32(first, 40) == 1
+        && first[304..320] == uuid
+        && first[520..522] == [0xaa, 0x20]
+        && first[524..526] == [0x6e, 0x55]
+}
+
+fn staging_region(off: u64, buf: &[u8], data: bool) -> (u64, usize) {
+    if data {
+        (off & !4095, 4096)
+    } else if buf.len() == 512 && buf.starts_with(b"IN") {
+        (off & !16383, 16384)
+    } else {
+        (off, buf.len())
+    }
 }
 
 pub(crate) struct Batch {
@@ -189,15 +218,7 @@ impl Batch {
         dev.read_bytes(base, &mut first)?;
         // Insist on the exact geometry of an initial mkfs unmount. Mount has
         // already validated record boundaries, UUID and unmount status.
-        if read_be_u32(&first, 0) != crate::xlog::XLOG_NATIVE_HEADER_MAGIC
-            || read_be_u32(&first, 4) != 1
-            || read_be_u32(&first, 12) != 512
-            || read_be_u32(&first, 20) != 0
-            || read_be_u32(&first, 40) != 1
-            || first[304..320] != uuid
-            || first[520..522] != [0xaa, 0x20]
-            || first[524..526] != [0x6e, 0x55]
-        {
+        if !initial_unmount(&first, uuid) {
             return Err(XfsError::UnsupportedVersion);
         }
         // No stale records, including after a zero sector or a torn append.
@@ -245,6 +266,37 @@ impl Batch {
     pub(crate) fn has_data(&self, off: u64) -> bool {
         self.data.contains_key(&off)
     }
+    fn check_region(
+        &self,
+        base: u64,
+        len: usize,
+        off: u64,
+        size: usize,
+        capacity: u64,
+    ) -> Result<u64> {
+        let end = crate::block_dev::check_io_bounds(base, len, capacity)?;
+        if !matches!(len, 512 | 4096 | 16384)
+            || base % 512 != 0
+            || off - base + size as u64 > len as u64
+            || (self.base != 0 && base < self.base + self.length && end > self.base)
+        {
+            return Err(XfsError::InvalidGeometry);
+        }
+        Ok(end)
+    }
+
+    fn check_overlap(&self, base: u64, len: usize, end: u64, data: bool) -> Result<()> {
+        for (is_data, map) in [(false, &self.meta), (true, &self.data)] {
+            if let Some((&p, v)) = map.range(..end).next_back()
+                && p + v.len() as u64 > base
+                && !(p == base && v.len() == len && is_data == data)
+            {
+                return Err(XfsError::ExtentOverlap);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn stage<D: XfsBlockDevice>(
         &mut self,
         dev: &D,
@@ -255,41 +307,24 @@ impl Batch {
         if buf.is_empty() {
             return Ok(());
         }
-        let (base, len) = if data {
-            (off & !4095, 4096)
-        } else if buf.len() == 512 && buf.starts_with(b"IN") {
-            (off & !16383, 16384)
-        } else {
-            (off, buf.len())
-        };
-        let end = crate::block_dev::check_io_bounds(base, len, dev.size_bytes())?;
-        if !(len == 512 || len == 4096 || len == 16384)
-            || base % 512 != 0
-            || off - base + buf.len() as u64 > len as u64
-            || (self.base != 0 && base < self.base + self.length && end > self.base)
-        {
-            return Err(XfsError::InvalidGeometry);
-        }
-        for (is_data, map) in [(false, &self.meta), (true, &self.data)] {
-            if let Some((&p, v)) = map.range(..end).next_back()
-                && p + v.len() as u64 > base
-                && !(p == base && v.len() == len && is_data == data)
-            {
-                return Err(XfsError::ExtentOverlap);
-            }
-        }
+        let (base, len) = staging_region(off, buf, data);
+        let end = self.check_region(base, len, off, buf.len(), dev.size_bytes())?;
+        self.check_overlap(base, len, end, data)?;
+        use alloc::collections::btree_map::Entry;
         let map = if data { &mut self.data } else { &mut self.meta };
-        if let alloc::collections::btree_map::Entry::Vacant(slot) = map.entry(base) {
-            if len > self.limit.saturating_sub(self.bytes) {
-                return Err(XfsError::NoSpace);
+        let dest = match map.entry(base) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                if len > self.limit.saturating_sub(self.bytes) {
+                    return Err(XfsError::NoSpace);
+                }
+                let mut raw = vec![0; len];
+                dev.read_bytes(base, &mut raw)?;
+                self.bytes += len;
+                slot.insert(raw)
             }
-            let mut raw = vec![0; len];
-            dev.read_bytes(base, &mut raw)?;
-            slot.insert(raw);
-            self.bytes += len;
-        }
+        };
         let inner = (off - base) as usize;
-        let dest = map.get_mut(&base).ok_or(XfsError::InvalidGeometry)?;
         dest[inner..inner + buf.len()].copy_from_slice(buf);
         Ok(())
     }
@@ -308,7 +343,7 @@ impl Batch {
         }
     }
 
-    fn records(&self) -> Result<Vec<Vec<u8>>> {
+    fn transaction_bodies(&self) -> Result<Vec<Body>> {
         let mut th = Vec::new();
         for field in [
             0x5452414eu32,
@@ -327,7 +362,7 @@ impl Batch {
                 Some(t) => *t,
                 None => buffer_type(bytes)?,
             };
-            let format = buffer_format(off, bytes, kind)?;
+            let format = buffer_format(off, bytes, kind);
             if body.bytes.len() + format.len() + bytes.len() + 24 > DATA_MAX {
                 bodies.push(core::mem::take(&mut body));
             }
@@ -344,6 +379,11 @@ impl Batch {
         let mut commit = Body::default();
         commit.op(2, &[]);
         bodies.push(commit);
+        Ok(bodies)
+    }
+
+    fn records(&self) -> Result<Vec<Vec<u8>>> {
+        let bodies = self.transaction_bodies()?;
         let mut pos = self.cursor;
         let mut encoded = Vec::new();
         let mut reserved = 2u64 + self.deferred.live;
@@ -367,8 +407,9 @@ impl Batch {
         pos.advance(2)?;
         Ok(encoded)
     }
-    pub(crate) fn stage_rt(&mut self, off: u64, bytes: &[u8]) -> Result<()> {
-        let n = bytes.len().next_multiple_of(4096);
+    pub(crate) fn stage_rt(&mut self, off: u64, bytes: &[u8], extent_bytes: usize) -> Result<()> {
+        // Charge and zero every allocated block past EOF before publishing it.
+        let n = bytes.len().next_multiple_of(extent_bytes);
         if self.rt.is_some() || n > self.limit.saturating_sub(self.bytes) {
             return Err(XfsError::NoSpace);
         }
@@ -385,17 +426,15 @@ impl Batch {
     pub(crate) fn check_space(&self) -> Result<()> {
         self.records().map(|_| ())
     }
-    pub(crate) fn finish<D: XfsBlockDevice>(self, dev: &mut D) -> Result<()> {
-        let records = self.records()?;
-        let (clean, log) = records.split_last().ok_or(XfsError::InvalidLogRecord)?;
-        let mut pos = self.cursor;
+    fn submit_data<D: XfsBlockDevice>(&self, dev: &mut D) -> Result<()> {
         if let Some((off, bytes)) = &self.rt {
             dev.write_realtime(*off, bytes)?;
         }
-        for (&off, bytes) in &self.data {
-            dev.write_bytes(off, bytes)?;
-        }
-        dev.flush()?;
+        checkpoint(dev, &self.data)
+    }
+
+    fn submit_log<D: XfsBlockDevice>(&self, dev: &mut D, log: &[Vec<u8>]) -> Result<Cursor> {
+        let mut pos = self.cursor;
         for (i, bytes) in log.iter().enumerate() {
             if i + 1 == log.len() {
                 dev.flush()?;
@@ -404,11 +443,26 @@ impl Batch {
             pos.advance((bytes.len() / BB) as u32)?;
         }
         dev.flush()?;
-        for (&off, bytes) in &self.meta {
-            dev.write_bytes(off, bytes)?;
-        }
-        dev.flush()?;
+        Ok(pos)
+    }
+
+    pub(crate) fn finish<D: XfsBlockDevice>(self, dev: &mut D) -> Result<()> {
+        let records = self.records()?;
+        let (clean, log) = records.split_last().ok_or(XfsError::InvalidLogRecord)?;
+        self.submit_data(dev)?;
+        let pos = self.submit_log(dev, log)?;
+        checkpoint(dev, &self.meta)?;
         pos.submit(dev, self.base, clean)?;
         dev.flush()
     }
 }
+
+fn checkpoint<D: XfsBlockDevice>(dev: &mut D, blocks: &BTreeMap<u64, Vec<u8>>) -> Result<()> {
+    for (&off, bytes) in blocks {
+        dev.write_bytes(off, bytes)?;
+    }
+    dev.flush()
+}
+
+#[cfg(test)]
+mod tests;

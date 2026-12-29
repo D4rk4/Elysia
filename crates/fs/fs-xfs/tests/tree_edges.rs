@@ -215,3 +215,54 @@ fn maximum_record_count_fits_exactly() {
     let raw = encode_bmbt_leaf(72 + count * 16, 8, 2, UUID, 0, &runs).unwrap();
     assert_eq!(&raw[6..8], &[255, 255]);
 }
+
+#[test]
+fn unused_slots_are_zero_filled_and_covered_by_the_checksum() {
+    let magic = XFS_ABTC_CRC_MAGIC;
+    let rec = AllocRec {
+        startblock: 23,
+        blockcount: 9,
+    };
+    let mut short = encode_alloc_btree_leaf(96, magic, 12, 3, UUID, 4, &[rec]).unwrap();
+    assert_eq!(&short[56..64], &[0, 0, 0, 23, 0, 0, 0, 9]);
+    assert_eq!(&short[64..], &[0; 32]);
+    short[95] = 1;
+    assert_eq!(
+        decode_alloc_btree_leaf(&short, magic, 4, &UUID),
+        Err(XfsError::BadCrc)
+    );
+
+    let mut long = encode_bmbt_leaf(96, 12, 3, UUID, 45, &[]).unwrap();
+    assert_eq!(&long[68..], &[0; 28]);
+    long[95] = 1;
+    assert_eq!(decode_bmbt_leaf(&long, 45, &UUID), Err(XfsError::BadCrc));
+}
+
+#[test]
+fn oversized_record_counts_are_rejected_even_when_space_is_available() {
+    let count = usize::from(u16::MAX) + 1;
+    let records = vec![
+        AllocRec {
+            startblock: 3,
+            blockcount: 2
+        };
+        count
+    ];
+    assert_eq!(
+        encode_alloc_btree_leaf(56 + 8 * count, XFS_ABTB_CRC_MAGIC, 12, 3, UUID, 4, &records),
+        Err(XfsError::NoSpace)
+    );
+    let extents = vec![
+        Extent {
+            state: ExtentState::Normal,
+            start_block: 3,
+            start_off: 4,
+            block_count: 2,
+        };
+        count
+    ];
+    assert_eq!(
+        encode_bmbt_leaf(72 + 16 * count, 12, 3, UUID, 45, &extents),
+        Err(XfsError::NoSpace)
+    );
+}
