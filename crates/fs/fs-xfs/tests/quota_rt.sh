@@ -46,7 +46,7 @@ if mkfs.xfs -N -n parent=0 "$data" >/dev/null 2>&1; then geometry+=(-n parent=0)
 geometry+=(-m "$meta" -i "$inode")
 mkfs.xfs -q "${geometry[@]}" "$data"
 mount_data rw,uquota,gquota,pquota
-xfs_quota -x -c 'limit -g bhard=4k 3333' -c 'limit -p ihard=1 4444' "$mnt"
+xfs_quota -x -c 'limit -g bhard=4k 3333' -c 'limit -p ihard=1 4444' -c 'limit -p bsoft=4k 80001' "$mnt"
 detach_images
 cargo run --offline --quiet --release --example quota_rt -- "$data"
 xfs_repair -n "$data"
@@ -59,7 +59,18 @@ check_charge() {
 check_charge u 5001
 check_charge g 6001
 check_charge p 70001
+check_charge p 80001
+[[ -c $mnt/upper && $(stat -c '%t:%T' "$mnt/upper") == 0:0 && -f $mnt/moved ]]
+rm "$mnt/upper" "$mnt/moved"
+echo "PASS Rust whiteout read and removed by Linux"
+[[ $(stat -c '%s' "$mnt/tree/sub/new") == 4097 ]]
+if ln "$mnt/charged" "$mnt/tree/sub/cross"; then exit 1; fi
+touch "$mnt/tree/sub/linux"
+xfs_quota -x -c 'report -p -n -i' "$mnt" |
+    awk '$1=="#80001" && $2==4 {ok=1} END{exit !ok}'
 detach_images
+xfs_repair -n "$data"
+echo "PASS inherited project, Linux EXDEV, soft-limit grace and reuse of a freed inode"
 echo "PASS checked user/group/project quotas, first allocation, transfers and rollback"
 
 # 64 bitmap pages and two summary pages. Sparse backing files, no bulk fill.

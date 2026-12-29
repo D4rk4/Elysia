@@ -62,6 +62,72 @@ fn quota(data: FileBlockDevice) {
     ] {
         assert_eq!((q.blocks, q.inodes), (2, 1));
     }
+    let mut volume = volume;
+    let (tree, sub, child) = volume
+        .transaction(|e| {
+            let tree = e.mkdir(root, "tree", 0o755)?;
+            e.set_project_inheritance(tree, 80001)?;
+            let sub = e.mkdir(tree, "sub", 0o755)?;
+            let child = e.create(sub, "new", 0o600)?;
+            e.write(child, 0, b"x")?;
+            Ok((tree, sub, child))
+        })
+        .unwrap();
+    assert_eq!(
+        volume.transaction(|e| e.set_project_inheritance(tree, 300)),
+        Err(XfsError::NotEmpty)
+    );
+    assert_eq!(
+        volume.transaction(|e| e.link(ino, sub, "bad")),
+        Err(XfsError::CrossProject)
+    );
+    assert_eq!(
+        volume.transaction(|e| e.rename(root, "charged", sub, "new", false)),
+        Err(XfsError::CrossProject)
+    );
+    assert_eq!(
+        volume.transaction(|e| e.write(child, 4096, b"y")),
+        Err(XfsError::UnsupportedVersion)
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    volume
+        .transaction_at(now, |e| e.write(child, 4096, b"y"))
+        .unwrap();
+    assert_eq!(
+        volume.transaction_at(now + 604805, |e| e.write(child, 8192, b"z")),
+        Err(XfsError::NoSpace)
+    );
+    volume.transaction(|e| e.truncate(child, 1)).unwrap();
+    // A replacement in the same slot must be charged to the new owner
+    // even when the allocator reuses its inode in this transaction.
+    volume
+        .transaction(|e| {
+            e.create(root, "upper", 0o600)?;
+            e.rename_whiteout(root, "upper", root, "moved", true)?;
+            Ok(())
+        })
+        .unwrap();
+    let replacement = volume
+        .transaction_at(now, |e| {
+            e.unlink(sub, "new")?;
+            let i = e.create(sub, "new", 0o600)?;
+            e.setattr(i, None, Some(5002), None)?;
+            e.write(i, 0, b"x")?;
+            e.write(i, 4096, b"y")?;
+            Ok(i)
+        })
+        .unwrap();
+    let volume = RootVolume::mount(volume.unmount().unwrap()).unwrap();
+    let fs = volume.view().unwrap();
+    assert_eq!(fs.project(sub).unwrap(), (80001, true));
+    assert_eq!(fs.project(replacement).unwrap(), (80001, false));
+    assert_eq!(fs.user_quota(5002).unwrap().blocks, 2);
+    let q = fs.project_quota(80001).unwrap();
+    assert_eq!((q.blocks, q.inodes), (2, 3));
+    fs.fsck_invariants().unwrap();
     volume.unmount().unwrap();
 }
 

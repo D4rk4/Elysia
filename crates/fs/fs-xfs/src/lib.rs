@@ -54,6 +54,8 @@ pub enum XfsError {
     AlreadyExists,
     /// Operation expected a directory but found a non-directory (or vice versa).
     InvalidFileType,
+    /// Destination directory enforces a different project ID.
+    CrossProject,
     /// Directory is not empty on unlink/rmdir.
     NotEmpty,
     /// Invalid file or directory name (empty, `/`, NUL, or too long).

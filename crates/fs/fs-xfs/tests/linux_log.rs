@@ -1239,3 +1239,136 @@ fn open_replaced_directory_lives_until_last_close_or_recovery() {
         }
     }
 }
+
+#[test]
+fn exchange_and_whiteout_are_atomic_across_parents() {
+    let mut device = trace();
+    let mut v = RootVolume::mount(&mut device).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let (a, b, tree, regular, leaf, collision) = v
+        .transaction(|e| {
+            let a = e.mkdir(root, "a", 0o755)?;
+            let b = e.mkdir(root, "b", 0o755)?;
+            let tree = e.mkdir(a, "tree", 0o755)?;
+            let leaf = e.create(tree, "child", 0o600)?;
+            let regular = e.create(b, "file", 0o600)?;
+            let collision = e.create(a, ".exchange-0", 0o600)?;
+            Ok((a, b, tree, regular, leaf, collision))
+        })
+        .unwrap();
+    assert!(
+        v.transaction(|e| e.exchange(a, "tree", tree, "child"))
+            .is_err()
+    );
+    assert_eq!(v.view().unwrap().lookup(a, "tree"), Ok(tree));
+    assert_eq!(v.view().unwrap().lookup(tree, "child"), Ok(leaf));
+    assert!(
+        v.transaction(|e| {
+            e.exchange(a, "tree", b, "file")?;
+            e.unlink(root, "missing")
+        })
+        .is_err()
+    );
+    assert_eq!(v.view().unwrap().lookup(a, "tree"), Ok(tree));
+    v.transaction(|e| e.exchange(a, "tree", b, "file")).unwrap();
+    let fs = v.view().unwrap();
+    assert_eq!(fs.lookup(a, ".exchange-0"), Ok(collision));
+    assert_eq!(fs.lookup(a, "tree"), Ok(regular));
+    assert_eq!(fs.lookup(b, "file"), Ok(tree));
+    assert_eq!(fs.readdir_with_parent(tree).unwrap().0, Some(b));
+    assert_eq!(fs.getattr(a).unwrap().nlink, 2);
+    assert_eq!(fs.getattr(b).unwrap().nlink, 3);
+    let marker = v
+        .transaction(|e| e.rename_whiteout(b, "file", a, "moved", true))
+        .unwrap()
+        .unwrap();
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    let fs = v.view().unwrap();
+    assert_eq!(fs.lookup(b, "file"), Ok(marker));
+    assert_eq!(
+        fs.getattr(marker).unwrap().ftype,
+        fs_xfs::dir::FileType::Character
+    );
+    assert_eq!(fs.lookup(a, "moved"), Ok(tree));
+    assert_eq!(fs.readdir_with_parent(tree).unwrap().0, Some(a));
+    assert_eq!(fs.lookup(tree, "child"), Ok(leaf));
+    assert_eq!(fs.lookup(a, ".exchange-1"), Err(XfsError::NotFound));
+    fs.fsck_invariants().unwrap();
+    v.transaction(|e| e.unlink(b, "file")).unwrap();
+    v.view().unwrap().fsck_invariants().unwrap();
+}
+
+// Turn a synthetic inode into a project quota inode with an initialized
+// root chunk. No host clock, Linux mount privilege or fixture download.
+#[test]
+fn quota_reuse_and_expiration_survive_reopen() {
+    use fs_xfs::crc32c::xfs_write_crc;
+    let mut v = RootVolume::mount(trace().dev).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let uuid = v.view().unwrap().superblock().uuid;
+    let quota = v
+        .transaction(|e| {
+            let q = e.create(root, "quota", 0o600)?;
+            let mut buf = [0; 4096];
+            for (i, d) in buf.as_chunks_mut::<136>().0.iter_mut().enumerate() {
+                d[..4].copy_from_slice(b"DQ\x01\x02");
+                d[4..8].copy_from_slice(&(i as u32).to_be_bytes());
+                if i == 0 {
+                    d[23] = 1;
+                    d[55] = 1;
+                    d[63] = 10;
+                }
+                d[120..136].copy_from_slice(&uuid);
+                xfs_write_crc(d, 108);
+            }
+            e.write(q, 0, &buf)?;
+            Ok(q)
+        })
+        .unwrap();
+    let mut raw = v.unmount().unwrap().into_inner();
+    for off in [0, 128 * 4096] {
+        let sb = &mut raw[off..off + 512];
+        sb[176..178].copy_from_slice(&0x608u16.to_be_bytes());
+        sb[232..240].copy_from_slice(&quota.to_be_bytes());
+        xfs_write_crc(sb, 224);
+    }
+    let mut v = RootVolume::mount(MemBlockDevice::from_vec(raw)).unwrap();
+    let (parent, ino) = v
+        .transaction(|e| {
+            let p = e.mkdir(root, "project", 0o755)?;
+            e.set_project_inheritance(p, 61)?;
+            let f = e.create(p, "data", 0o600)?;
+            e.write(f, 0, b"start")?;
+            Ok((p, f))
+        })
+        .unwrap();
+    assert_eq!(
+        v.transaction(|e| e.write(ino, 4096, b"extra")),
+        Err(XfsError::UnsupportedVersion)
+    );
+    v.transaction_at(100, |e| e.write(ino, 4096, b"extra"))
+        .unwrap();
+    let mut v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    assert_eq!(
+        v.transaction_at(111, |e| e.write(ino, 8192, b"denied")),
+        Err(XfsError::NoSpace)
+    );
+    assert_eq!(v.view().unwrap().project_quota(61).unwrap().blocks, 2);
+    let next = v
+        .transaction(|e| {
+            e.unlink(parent, "data")?;
+            let i = e.create(root, "other", 0o600)?;
+            e.set_project(i, 99)?;
+            e.write(i, 0, b"ok")?;
+            Ok(i)
+        })
+        .unwrap();
+    assert_eq!(next, ino);
+    let v = RootVolume::mount(v.unmount().unwrap()).unwrap();
+    let fs = v.view().unwrap();
+    for (id, blocks) in [(61, 0), (99, 1)] {
+        let q = fs.project_quota(id).unwrap();
+        assert_eq!((q.inodes, q.blocks), (1, blocks));
+    }
+    fs.fsck_invariants().unwrap();
+}

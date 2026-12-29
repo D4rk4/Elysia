@@ -103,13 +103,24 @@ fn record_offset(id: u32) -> usize {
     (id % PER_BLOCK) as usize * DQSIZE
 }
 
-// Root stores grace period durations. Other IDs store absolute expiry
-// times, which cannot be updated without an independent wall clock.
-fn requires_grace(d: &[u8], defaults: &[u8]) -> bool {
-    read_be_u64(d, 56) != 0
-        || [16, 32]
-            .iter()
-            .any(|&p| read_be_u64(d, p) != 0 || read_be_u64(defaults, p) != 0)
+// The root record stores durations in seconds. Other dquots hold
+// absolute expirations, rounded up to four seconds for bigtime.
+fn expiry(now: u64, duration: u32, big: bool) -> Result<u32> {
+    let interval = if duration == 0 {
+        7 * 86400
+    } else {
+        u64::from(duration)
+    };
+    let end = now.checked_add(interval).ok_or(XfsError::Overflow)?;
+    if big {
+        let ticks = end.div_ceil(4);
+        if ticks > 4_074_815_106 {
+            return Err(XfsError::Overflow);
+        }
+        Ok(ticks as u32)
+    } else {
+        u32::try_from(end).map_err(|_| XfsError::Overflow)
+    }
 }
 
 fn charge(
@@ -118,29 +129,63 @@ fn charge(
     id: u32,
     enforce: bool,
     delta: (Counts, Counts),
+    clock: Option<u64>,
 ) -> Result<()> {
     let ((blocks, files), (now, inodes)) = delta;
-    if id != 0 && requires_grace(d, defaults) {
-        return Err(XfsError::UnsupportedVersion);
-    }
-    for (prev, next, count, hard) in [(blocks, now, 40, 8), (files, inodes, 48, 24)] {
+    let big = d[3] & 0x80 != 0;
+    for (prev, next, count, hard, timer) in [(blocks, now, 40, 8, 60), (files, inodes, 48, 24, 56)]
+    {
         let stored = read_be_u64(d, count);
         let value = stored
             .checked_sub(prev)
             .and_then(|v| v.checked_add(next))
             .ok_or(XfsError::ConservationViolation)?;
-        let limit = match read_be_u64(d, hard) {
-            0 => read_be_u64(defaults, hard),
-            v => v,
-        };
-        if id != 0 && enforce && limit != 0 && value > limit && value > stored {
-            return Err(XfsError::NoSpace);
+        if id != 0 && value != stored {
+            let limit = |offset| match read_be_u64(d, offset) {
+                0 => read_be_u64(defaults, offset),
+                v => v,
+            };
+            let max = limit(hard);
+            let soft = limit(hard + 8);
+            let over_hard = max != 0 && value > max;
+            let over_soft = soft != 0 && value > soft;
+            let mut deadline = read_be_u32(d, timer);
+            if enforce && value > stored {
+                if over_hard {
+                    return Err(XfsError::NoSpace);
+                }
+                if over_soft && deadline != 0 {
+                    let until = u64::from(deadline) * if big { 4 } else { 1 };
+                    if clock.ok_or(XfsError::UnsupportedVersion)? > until {
+                        return Err(XfsError::NoSpace);
+                    }
+                }
+            }
+            if !over_soft && !over_hard {
+                deadline = 0;
+            } else if deadline == 0 {
+                deadline = expiry(
+                    clock.ok_or(XfsError::UnsupportedVersion)?,
+                    read_be_u32(defaults, timer),
+                    big,
+                )?;
+            }
+            d[timer..timer + 4].copy_from_slice(&deadline.to_be_bytes());
         }
         d[count..count + 8].copy_from_slice(&value.to_be_bytes());
     }
     d[112..120].fill(0);
     xfs_write_crc(d, 108);
     Ok(())
+}
+
+impl RawDinode {
+    pub(super) fn check_project(&self, file: &Self) -> Result<()> {
+        if self.inherit_project && self.project != file.project {
+            return Err(XfsError::CrossProject);
+        }
+        Ok(())
+    }
 }
 
 impl<D: XfsBlockDevice> DiskXfs<D> {
@@ -244,64 +289,68 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.quota(PROJECT, project)
     }
 
-    fn inode_usage(&self, map: &mut Usage, ino: u64, flags: u16) -> Result<()> {
-        if [64, 72, 160, 168, 232]
-            .iter()
-            .any(|&o| read_be_u64(&self.sb_raw, o) == ino)
-        {
-            return Ok(());
-        }
-        let mut raw = [0; 512];
-        self.dev
-            .read_bytes(self.ino_to_byte_offset(ino)?, &mut raw)?;
-        let di = RawDinode::decode(&raw, ino, &self.meta_uuid)?;
-        let mut project = 0;
-        if flags & PROJECT.account != 0 {
-            if read_be_u16(&raw, 90) & (1 << 9) != 0 {
-                // Inherited project IDs also constrain links and renames.
-                return Err(XfsError::UnsupportedVersion);
-            }
-            project = u32::from(read_be_u16(&raw, 20)) | (u32::from(read_be_u16(&raw, 22)) << 16);
-        }
-        for (domain, id) in [(USER, di.uid), (GROUP, di.gid), (PROJECT, project)] {
-            if flags & domain.account != 0 {
-                let (blocks, files) = map.entry((domain, id)).or_default();
-                *blocks = blocks.checked_add(di.nblocks).ok_or(XfsError::Overflow)?;
-                *files += 1;
-            }
-        }
-        Ok(())
+    /// Return the inode project number and directory inheritance flag.
+    pub fn project(&self, ino: u64) -> Result<(u32, bool)> {
+        let di = self.read_inode(ino)?;
+        Ok((di.project, di.inherit_project))
     }
 
-    pub(super) fn usage(&self) -> Result<Usage> {
-        let mut map = Usage::new();
-        let flags = read_be_u16(&self.sb_raw, 176);
-        if flags == 0 {
-            return Ok(map);
-        }
-        for ag in &self.ags {
-            let base = u64::from(ag.seqno) << (self.agblklog + self.inopblog);
-            for rec in &ag.inobt_recs {
-                for bit in 0..64 {
-                    if rec.free_bitmap & (1 << bit) == 0 {
-                        self.inode_usage(&mut map, base + u64::from(rec.startino + bit), flags)?;
+    // The device still contains the original inode images until commit.
+    // Consult the original allocation bitmap too: a new chunk may contain
+    // unrelated old bytes, and free+reuse can change the owner in one edit.
+    fn quota_delta(&self, flags: u16) -> Result<(Usage, Usage)> {
+        let mut old = Usage::new();
+        let mut new = Usage::new();
+        let batch = self.dev.batch.as_ref().ok_or(XfsError::InvalidLogRecord)?;
+        for &ino in &batch.quota_inodes {
+            if [64, 72, 160, 168, 232]
+                .iter()
+                .any(|&o| read_be_u64(&self.sb_raw, o) == ino)
+            {
+                continue;
+            }
+            let idx = self.ino_to_ag(ino)?;
+            let rel = (ino & ((1u64 << (self.agblklog + self.inopblog)) - 1)) as u32;
+            let current = &self.ags[idx];
+            let original = self.undo.get(&idx).unwrap_or(current);
+            for (ag, map, before) in [(original, &mut old, true), (current, &mut new, false)] {
+                if !ag.inobt_recs.iter().any(|rec| rec.is_allocated(rel)) {
+                    continue;
+                }
+                let di = if before {
+                    let mut raw = [0; 512];
+                    self.dev
+                        .inner
+                        .read_bytes(self.ino_to_byte_offset(ino)?, &mut raw)?;
+                    RawDinode::decode(&raw, ino, &self.meta_uuid)?
+                } else {
+                    self.read_inode(ino)?
+                };
+                if di.mode == 0 || di.realtime {
+                    return Err(XfsError::UnsupportedVersion);
+                }
+                for (domain, id) in [(USER, di.uid), (GROUP, di.gid), (PROJECT, di.project)] {
+                    if flags & domain.account != 0 {
+                        let (blocks, files) = map.entry((domain, id)).or_default();
+                        *blocks = blocks.checked_add(di.nblocks).ok_or(XfsError::Overflow)?;
+                        *files += 1;
                     }
                 }
             }
         }
-        Ok(map)
+        Ok((old, new))
     }
 
     fn apply_charge(
         &mut self,
         domain: Domain,
         id: u32,
-        prev: Counts,
-        next: Counts,
+        delta: (Counts, Counts),
+        now: Option<u64>,
         defaults: &[u8],
     ) -> Result<()> {
         let (off, mut buf) = match self.quota_chunk(domain, id) {
-            Err(XfsError::NotFound) if prev == (0, 0) => self.allocate_chunk(domain, id)?,
+            Err(XfsError::NotFound) if delta.0 == (0, 0) => self.allocate_chunk(domain, id)?,
             other => other?,
         };
         let pos = record_offset(id);
@@ -311,7 +360,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             defaults,
             id,
             enforce,
-            (prev, next),
+            delta,
+            now,
         )?;
         self.dev
             .batch
@@ -322,11 +372,12 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.dev.write_bytes(off, &buf)
     }
 
-    pub(super) fn apply_quotas(&mut self, mut old: Usage) -> Result<()> {
-        if read_be_u16(&self.sb_raw, 176) == 0 {
+    pub(super) fn apply_quotas(&mut self, now: Option<u64>) -> Result<()> {
+        let flags = read_be_u16(&self.sb_raw, 176);
+        if flags == 0 {
             return Ok(());
         }
-        let new = self.usage()?;
+        let (mut old, new) = self.quota_delta(flags)?;
         for key in new.keys() {
             old.entry(*key).or_default();
         }
@@ -339,7 +390,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             if let alloc::collections::btree_map::Entry::Vacant(slot) = defaults.entry(domain) {
                 slot.insert(self.quota_chunk(domain, 0)?.1);
             }
-            self.apply_charge(domain, id, prev, next, &defaults[&domain])?;
+            self.apply_charge(domain, id, (prev, next), now, &defaults[&domain])?;
         }
         Ok(())
     }
@@ -357,25 +408,38 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
         self.run(ino, |fs| fs.setattr(ino, mode, uid, gid))
     }
 
-    /// Move a singly linked regular file to a different project on a
-    /// checked project quota volume. Directory inheritance is unsupported.
+    /// Move a singly linked regular file to a different project.
     pub fn set_project(&mut self, ino: u64, id: u32) -> Result<()> {
+        self.assign_project(ino, id, false)
+    }
+
+    /// Assign an empty directory to a project. New subdirectories inherit
+    /// the restriction, and links or moves from other projects are rejected.
+    pub fn set_project_inheritance(&mut self, dir: u64, id: u32) -> Result<()> {
+        self.assign_project(dir, id, true)
+    }
+
+    fn assign_project(&mut self, ino: u64, id: u32, inherit: bool) -> Result<()> {
         self.run(ino, |fs| {
-            let di = fs.read_inode(ino)?;
+            let mut di = fs.read_inode(ino)?;
             if read_be_u16(&fs.sb_raw, 176) & PROJECT.account == 0
-                || di.ftype() != FileType::Regular
-                || di.nlink != 1
                 || (id > u16::MAX as u32 && fs.features2 & 0x80 == 0)
             {
                 return Err(XfsError::UnsupportedVersion);
             }
-            let off = fs.ino_to_byte_offset(ino)?;
-            let mut raw = [0; 512];
-            fs.dev.read_bytes(off, &mut raw)?;
-            raw[20..22].copy_from_slice(&(id as u16).to_be_bytes());
-            raw[22..24].copy_from_slice(&((id >> 16) as u16).to_be_bytes());
-            xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
-            fs.dev.write_bytes(off, &raw)?;
+            if inherit {
+                if di.ftype() != FileType::Directory {
+                    return Err(XfsError::InvalidFileType);
+                }
+                if !fs.read_dir_entries(&di)?.1.is_empty() {
+                    return Err(XfsError::NotEmpty);
+                }
+            } else if di.ftype() != FileType::Regular || di.nlink != 1 {
+                return Err(XfsError::UnsupportedVersion);
+            }
+            di.project = id;
+            di.inherit_project = inherit;
+            fs.write_inode(&di)?;
             fs.log_txn(ino, b"project")
         })
     }
@@ -435,16 +499,82 @@ mod tests {
         defaults[8..16].copy_from_slice(&2_u64.to_be_bytes());
         let delta = ((0, 0), (3, 1));
         assert_eq!(
-            charge(&mut d, &defaults, 47, true, delta),
+            charge(&mut d, &defaults, 47, true, delta, None),
             Err(XfsError::NoSpace)
         );
-        assert!(charge(&mut d, &defaults, 47, false, delta).is_ok());
+        assert!(charge(&mut d, &defaults, 47, false, delta, Some(100)).is_ok());
         assert_eq!(read_be_u64(&d, 40), 3);
         assert_eq!(read_be_u64(&d, 48), 1);
+        defaults[15] = 0;
         defaults[23] = 1;
         assert_eq!(
-            charge(&mut d, &defaults, 47, true, delta),
+            charge(&mut d, &defaults, 47, true, delta, None),
             Err(XfsError::UnsupportedVersion)
         );
+    }
+
+    #[test]
+    fn quota_expirations_round_up_and_cannot_be_extended_by_writes() {
+        for big in [false, true] {
+            for blocks in [true, false] {
+                let mut d = [0; DQSIZE];
+                let mut defaults = [0; DQSIZE];
+                d[3] = if big { 0x81 } else { 1 };
+                let (soft, timer) = if blocks { (16, 60) } else { (32, 56) };
+                defaults[soft + 7] = 1;
+                defaults[timer + 3] = 7;
+                let amounts = |n| if blocks { (n, 0) } else { (0, n) };
+                let mut change = |delta, clock| {
+                    let result =
+                        charge(&mut d, &defaults, 91, true, ((0, 0), amounts(delta)), clock);
+                    (result, read_be_u32(&d, timer))
+                };
+                assert_eq!(change(1, None), (Ok(()), 0));
+                assert_eq!(change(1, None), (Err(XfsError::UnsupportedVersion), 0));
+                let deadline = if big { 27 } else { 107 };
+                let end = if big { 108 } else { 107 };
+                assert_eq!(change(1, Some(100)), (Ok(()), deadline));
+                assert_eq!(change(1, Some(end)), (Ok(()), deadline));
+                assert_eq!(change(1, Some(end + 1)), (Err(XfsError::NoSpace), deadline));
+                charge(&mut d, &defaults, 91, true, (amounts(2), (0, 0)), None).unwrap();
+                assert_eq!(read_be_u32(&d, timer), 0);
+                assert!(xfs_check_crc(&d, 108));
+            }
+        }
+        assert_eq!(expiry(1, 0, false), Ok(604801));
+        assert_eq!(expiry(u64::MAX, 1, true), Err(XfsError::Overflow));
+        assert_eq!(
+            expiry(u64::from(u32::MAX), 1, false),
+            Err(XfsError::Overflow)
+        );
+        assert_eq!(expiry(4_074_815_106 * 4, 1, true), Err(XfsError::Overflow));
+    }
+
+    #[test]
+    fn raw_project_flags_and_directory_constraints() {
+        let dev = crate::block_dev::MemBlockDevice::new(256 * 4096);
+        let mut fs = DiskXfs::format(dev, 4096, 512, 2, 128, 32).unwrap();
+        let root = fs.sb.rootino;
+        let outside = fs.create(root, "plain", 0o600).unwrap();
+        let top = fs.mkdir(root, "inherited", 0o755).unwrap();
+        let mut di = fs.read_inode(top).unwrap();
+        di.project = 0x1234_5678;
+        di.inherit_project = true;
+        fs.write_inode(&di).unwrap();
+        let sub = fs.mkdir(top, "sub", 0o755).unwrap();
+        let child = fs.create(sub, "file", 0o644).unwrap();
+        let link = fs.symlink(sub, "alias", "file").unwrap();
+        assert_eq!(fs.project(sub), Ok((di.project, true)));
+        for ino in [child, link] {
+            assert_eq!(fs.project(ino), Ok((di.project, false)));
+        }
+        assert_eq!(
+            fs.rename(root, "plain", sub, "file", false),
+            Err(XfsError::CrossProject)
+        );
+        assert_eq!(fs.lookup(root, "plain"), Ok(outside));
+        assert_eq!(fs.lookup(sub, "file"), Ok(child));
+        fs.rename(sub, "file", top, "moved", true).unwrap();
+        assert_eq!(fs.project(child), Ok((di.project, false)));
     }
 }

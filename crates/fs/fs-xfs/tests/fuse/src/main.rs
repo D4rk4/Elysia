@@ -13,6 +13,7 @@ fn errno(e: XfsError) -> i32 {
     match e {
         XfsError::NotFound => libc::ENOENT,
         XfsError::AlreadyExists => libc::EEXIST,
+        XfsError::CrossProject => libc::EXDEV,
         XfsError::NotEmpty => libc::ENOTEMPTY,
         XfsError::NoSpace => libc::ENOSPC,
         XfsError::InvalidName => libc::EINVAL,
@@ -317,7 +318,7 @@ impl Filesystem for Mount {
     }
     fn rename(
         &mut self,
-        _: &Request<'_>,
+        req: &Request<'_>,
         p: u64,
         n: &OsStr,
         to: u64,
@@ -325,16 +326,34 @@ impl Filesystem for Mount {
         flags: u32,
         r: ReplyEmpty,
     ) {
-        if flags > 1 {
-            return r.error(libc::EOPNOTSUPP);
+        let whiteout = flags & libc::RENAME_WHITEOUT != 0;
+        let exchange = flags == libc::RENAME_EXCHANGE;
+        if !exchange && flags & !(libc::RENAME_NOREPLACE | libc::RENAME_WHITEOUT) != 0 {
+            return r.error(libc::EINVAL);
         }
+        if whiteout && req.uid() != 0 {
+            return r.error(libc::EPERM);
+        }
+        let exclusive = flags & libc::RENAME_NOREPLACE != 0;
         let (p, to) = (self.ino(p), self.ino(to));
         done(
             r,
             self.v.transaction(|e| {
-                let child = e.view().lookup(p, name(n)?)?;
-                e.rename(p, name(n)?, to, name(new)?, flags == 1)?;
+                let (from, dest) = (name(n)?, name(new)?);
+                let child = e.view().lookup(p, from)?;
                 let now = Some(stamp(SystemTime::now()));
+                if exchange {
+                    let second = e.view().lookup(to, dest)?;
+                    e.exchange(p, from, to, dest)?;
+                    e.set_times(second, None, None, now)?;
+                } else if whiteout {
+                    if let Some(marker) = e.rename_whiteout(p, from, to, dest, exclusive)? {
+                        e.setattr(marker, None, Some(req.uid()), Some(req.gid()))?;
+                        e.set_times(marker, now, now, now)?;
+                    }
+                } else {
+                    e.rename(p, from, to, dest, exclusive)?;
+                }
                 e.set_times(child, None, None, now)?;
                 e.set_times(p, None, now, now)?;
                 if p != to {

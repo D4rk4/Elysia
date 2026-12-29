@@ -161,6 +161,8 @@ struct RawDinode {
     format: u8, // 1=local, 2=extents, 3=btree
     uid: u32,
     gid: u32,
+    project: u32,
+    inherit_project: bool,
     nlink: u32,
     size: u64,
     nblocks: u64,
@@ -227,6 +229,11 @@ impl RawDinode {
         buf[8..12].copy_from_slice(&self.uid.to_be_bytes());
         buf[12..16].copy_from_slice(&self.gid.to_be_bytes());
         buf[16..20].copy_from_slice(&self.nlink.to_be_bytes());
+        buf[20..22].copy_from_slice(&(self.project as u16).to_be_bytes());
+        buf[22..24].copy_from_slice(&((self.project >> 16) as u16).to_be_bytes());
+        if self.inherit_project {
+            buf[90..92].copy_from_slice(&(1u16 << 9).to_be_bytes());
+        }
         buf[32..36].copy_from_slice(&(self.atime_sec as i32).to_be_bytes());
         buf[36..40].copy_from_slice(&self.atime_nsec.to_be_bytes());
         buf[40..44].copy_from_slice(&(self.mtime_sec as i32).to_be_bytes());
@@ -313,6 +320,8 @@ impl RawDinode {
             format: buf[5],
             uid: read_be_u32(buf, 8),
             gid: read_be_u32(buf, 12),
+            project: u32::from(read_be_u16(buf, 20)) | (u32::from(read_be_u16(buf, 22)) << 16),
+            inherit_project: read_be_u16(buf, 90) & (1 << 9) != 0,
             nlink: read_be_u32(buf, 16),
             size: read_be_u64(buf, 56),
             nblocks: read_be_u64(buf, 64),
@@ -601,6 +610,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             format: 1, // local shortform
             uid: 0,
             gid: 0,
+            project: 0,
+            inherit_project: false,
             nlink: 2,
             size: root_dfork.len() as u64,
             nblocks: 0,
@@ -1164,6 +1175,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                 (1u8, t.len() as u64, t.to_vec())
             }
             FileType::Regular => (2u8, 0u64, Vec::new()),
+            // Overlay whiteout. XFS_DINODE_FMT_DEV stores an inline dev_t.
+            FileType::Character if mode == 0o020_000 => (0u8, 0u64, alloc::vec![0;4]),
             _ => return Err(XfsError::InvalidFileType),
         };
         let child = RawDinode {
@@ -1172,6 +1185,12 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             format,
             uid: 0,
             gid: 0,
+            project: if parent.inherit_project {
+                parent.project
+            } else {
+                0
+            },
+            inherit_project: parent.inherit_project && ftype == FileType::Directory,
             nlink: if ftype == FileType::Directory { 2 } else { 1 },
             size,
             nblocks: 0,
@@ -1576,7 +1595,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     }
 
     fn release_unlinked(&mut self, di: &RawDinode) -> Result<(), XfsError> {
-        if di.format != 1 {
+        if di.format != 1 && !di.whiteout() {
             for ext in self.load_data_extents(di)? {
                 self.free_blocks_fsbno(ext.start_block, u64::from(ext.block_count))?;
             }
@@ -1659,6 +1678,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             let mut new_parent = self.read_inode(new_parent_ino)?;
             if new_parent.ftype() != FileType::Directory {
                 return Err(XfsError::InvalidFileType);
+            }
+            if new_parent.inherit_project {
+                new_parent.check_project(&self.read_inode(moved.ino)?)?;
             }
             // Prevent moving a directory into itself or any descendant (bounded walk).
             if moved.ftype == FileType::Directory {
@@ -1763,6 +1785,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.require_rw()?;
         let _ = split_xattr_name(name)?;
         let mut di = self.read_inode(ino)?;
+        if di.format == 0 {
+            return Err(XfsError::UnsupportedVersion);
+        }
         let mut map = self.read_attrs(&di)?;
         let exists = map.contains_key(name);
         if create && exists {
@@ -2050,6 +2075,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         let off = self.ino_to_byte_offset(di.ino)?;
         let mut raw = di.encode(usize::from(self.sb.inodesize), self.meta_uuid)?;
         if self.ongoing() {
+            if read_be_u16(&self.sb_raw, 176) != 0 {
+                self.dev.batch.as_mut().unwrap().quota_inodes.insert(di.ino);
+            }
             if di.nlink == 0 {
                 self.touch_ag(self.ino_to_ag(di.ino)?);
             }
@@ -2057,13 +2085,15 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             self.dev.read_bytes(off, &mut old)?;
             if old.starts_with(b"IN") {
                 if read_be_u16(&old, 2) != 0 && di.mode != 0 {
-                    for range in [6..8, 20..32, 32..56, 72..76, 84..96, 104..112, 120..152] {
+                    for range in [6..8, 24..32, 32..56, 72..76, 84..96, 104..112, 120..152] {
                         raw[range.clone()].copy_from_slice(&old[range]);
                     }
                 } else {
                     raw[92..96]
                         .copy_from_slice(&read_be_u32(&old, 92).wrapping_add(1).to_be_bytes());
                 }
+                // Keep unrelated Linux inode flags when updating inheritance.
+                raw[90] = (raw[90] & !2) | (u8::from(di.inherit_project) << 1);
                 if di.realtime {
                     raw[91] |= 1;
                 }
@@ -2238,6 +2268,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             }
             dead.anextents = 0;
             dead.mode = 0;
+            dead.project = 0;
+            dead.inherit_project = false;
             dead.nlink = 0;
             dead.format = 2;
             dead.size = 0;

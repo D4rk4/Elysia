@@ -66,6 +66,23 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     /// Commit all changes atomically. No home data is overwritten before
     /// commit. Failed edits and preflight errors submit no writes.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Edit<'_, D>) -> Result<T>) -> Result<T> {
+        self.transaction_inner(None, f)
+    }
+    /// Submit with trusted wall-clock seconds since the Unix epoch. Use for
+    /// transactions that can start a quota grace period or grow past a soft
+    /// limit. A clockless transaction refuses any change requiring the time.
+    pub fn transaction_at<T>(
+        &mut self,
+        unix_seconds: u64,
+        f: impl FnOnce(&mut Edit<'_, D>) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction_inner(Some(unix_seconds), f)
+    }
+    fn transaction_inner<T>(
+        &mut self,
+        now: Option<u64>,
+        f: impl FnOnce(&mut Edit<'_, D>) -> Result<T>,
+    ) -> Result<T> {
         let mut fs = self.fs.take().ok_or(XfsError::InvalidLogRecord)?;
         let backup = (fs.sb, fs.sb_raw, fs.ags.len());
         let build = (|| {
@@ -74,7 +91,6 @@ impl<D: XfsBlockDevice> RootVolume<D> {
             }
             fs.dev.batch.as_mut().unwrap().limit = self.staging_limit;
             fs.dev.batch.as_mut().unwrap().pinned = self.pins.keys().copied().collect();
-            let usage = fs.usage()?;
             let mut edit = Edit {
                 fs: &mut fs,
                 failure: None,
@@ -84,7 +100,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
                 return Err(err);
             }
             if fs.dirty {
-                fs.apply_quotas(usage)?;
+                fs.apply_quotas(now)?;
                 fs.prepare_commit(&backup.0)?;
                 fs.dev.batch.as_ref().unwrap().check_space()?;
             }
@@ -199,6 +215,66 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
             fs.unlink(parent, name)
         })
     }
+    /// Atomically exchange two existing entries, including directories of
+    /// different types. All three moves are staged in one transaction. The
+    /// scratch name is never part of a committed directory or log record.
+    pub fn exchange(&mut self, parent: u64, name: &str, to: u64, other: &str) -> Result<()> {
+        self.run(parent, |fs| {
+            validate_name(name)?;
+            validate_name(other)?;
+            fs.check_user_inode(to)?;
+            let a = fs.lookup(parent, name)?;
+            let b = fs.lookup(to, other)?;
+            fs.check_user_inode(a)?;
+            fs.check_user_inode(b)?;
+            if a == b {
+                return Ok(());
+            }
+            let entries = fs.readdir_with_parent(parent)?.1;
+            let used = entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<alloc::collections::BTreeSet<_>>();
+            let temporary = (0..=used.len())
+                .map(|n| alloc::format!(".exchange-{n:x}"))
+                .find(|s| !used.contains(s.as_str()))
+                .ok_or(XfsError::NoSpace)?;
+            fs.rename(parent, name, parent, &temporary, true)?;
+            fs.rename(to, other, parent, name, true)?;
+            fs.rename(parent, &temporary, to, other, true)
+        })
+    }
+
+    /// Privileged overlay rename. Leave a character device with dev_t 0:0
+    /// in place of the old name. The caller must enforce creation privileges.
+    pub fn rename_whiteout(
+        &mut self,
+        parent: u64,
+        name: &str,
+        to: u64,
+        other: &str,
+        no_replace: bool,
+    ) -> Result<Option<u64>> {
+        let same = self.run(parent, |fs| {
+            let from = fs.lookup(parent, name)?;
+            fs.check_user_inode(to)?;
+            match fs.lookup(to, other) {
+                Ok(_) if no_replace => Err(XfsError::AlreadyExists),
+                Ok(ino) => Ok(ino == from),
+                Err(XfsError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        self.rename(parent, name, to, other, no_replace)?;
+        if same {
+            return Ok(None);
+        }
+        self.run(parent, |fs| {
+            fs.create_entry(parent, name, FileType::Character, 0o020_000, None)
+                .map(Some)
+        })
+    }
+
     /// Atomically move an entry, optionally replacing the destination.
     pub fn rename(
         &mut self,
@@ -218,6 +294,18 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
             }
             fs.rename(parent, name, to, new_name, no_replace)
         })
+    }
+}
+
+impl RawDinode {
+    pub(super) fn whiteout(&self) -> bool {
+        self.ftype() == FileType::Character
+            && self.format == 0
+            && self.size == 0
+            && self.nextents == 0
+            && self.nblocks == 0
+            && self.forkoff == 0
+            && self.dfork.get(..4) == Some(&[0; 4])
     }
 }
 
@@ -376,7 +464,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         }
         if di.realtime
             || (di.nlink == 0 && !orphan)
-            || !matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
+            || !(matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000) || di.whiteout())
             || (di.forkoff != 0 && di.aformat != 1 && !(di.aformat == 2 && di.anextents <= 1))
             || (di.ftype() == FileType::Symlink && di.format != 1)
         {
@@ -744,6 +832,7 @@ impl<D: XfsBlockDevice> Edit<'_, D> {
             if dir.ftype() != FileType::Directory {
                 return Err(XfsError::InvalidFileType);
             }
+            dir.check_project(&file)?;
             let (gp, mut entries) = fs.read_dir_entries(&dir)?;
             if entries.iter().any(|e| e.name == name) {
                 return Err(XfsError::AlreadyExists);
@@ -906,11 +995,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             self.persist_ag(idx)?;
         }
         self.persist_superblocks()?;
-        if shared
-            || growth
-            || self.dev.inner.realtime().is_some()
-            || read_be_u16(&self.sb_raw, 176) != 0
-        {
+        if shared || growth || self.dev.inner.realtime().is_some() {
             self.fsck_invariants()?;
         } else {
             self.check_changed_groups(old)?;

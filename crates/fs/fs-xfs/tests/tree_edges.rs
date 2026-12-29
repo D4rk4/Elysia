@@ -171,3 +171,47 @@ fn distinct_inode_records_and_empty_extent_list() {
     let raw = encode_bmbt_leaf(72, 512, 1, UUID, 67, &[]).unwrap();
     assert_eq!(decode_bmbt_leaf(&raw, 67, &UUID), Ok(Vec::new()));
 }
+
+#[test]
+fn malformed_free_mask_does_not_allocate_a_hidden_slot() {
+    let mut rec = InobtRec {
+        startino: 0,
+        holemask: 1,
+        count: 60,
+        freecount: 0,
+        free_bitmap: 16,
+    };
+    assert_eq!(rec.alloc_one(), None);
+    assert!(!rec.is_allocated(0));
+    rec.freecount = 1;
+    rec.free_bitmap = 1;
+    assert_eq!(rec.alloc_one(), None);
+    rec.holemask = 0;
+    assert_eq!(rec.alloc_one(), Some(0));
+}
+
+#[test]
+fn maximum_record_count_fits_exactly() {
+    let count = usize::from(u16::MAX);
+    let free = vec![
+        AllocRec {
+            startblock: 1,
+            blockcount: 1
+        };
+        count
+    ];
+    let bytes = 56 + 8 * count;
+    let raw = encode_alloc_btree_leaf(bytes, XFS_ABTB_CRC_MAGIC, 8, 2, UUID, 0, &free).unwrap();
+    assert_eq!(&raw[6..8], &[255, 255]);
+    let runs = vec![
+        Extent {
+            state: ExtentState::Normal,
+            start_block: 1,
+            start_off: 0,
+            block_count: 1
+        };
+        count
+    ];
+    let raw = encode_bmbt_leaf(72 + count * 16, 8, 2, UUID, 0, &runs).unwrap();
+    assert_eq!(&raw[6..8], &[255, 255]);
+}

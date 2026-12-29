@@ -72,7 +72,7 @@ impl InobtRec {
     ///
     /// Returns the AG-relative inode number if one is available.
     pub fn alloc_one(&mut self) -> Option<u32> {
-        if self.freecount == 0 || self.free_bitmap == 0 {
+        if self.freecount == 0 {
             return None;
         }
         let bit = (self.free_bitmap & self.present()).trailing_zeros();
@@ -685,9 +685,8 @@ pub fn alloc_recs_valid_bnobt(recs: &[AllocRec]) -> bool {
             return false;
         }
         let s = u64::from(r.startblock);
-        let Some(e) = s.checked_add(u64::from(r.blockcount)) else {
-            return false;
-        };
+        // Both components are u32, so the exclusive end fits in u64.
+        let e = s + u64::from(r.blockcount);
         if let Some(pe) = prev_end
             && s < pe
         {
@@ -822,6 +821,9 @@ mod bmbt_tests {
         sb.dblocks = 44;
         read_bmbt(dev, &sb, 5, root, INO, &UUID, count)
     }
+
+    #[path = "edges.rs"]
+    mod edges;
 
     #[test]
     fn reads_multilevel_and_single_level_in_file_order() {

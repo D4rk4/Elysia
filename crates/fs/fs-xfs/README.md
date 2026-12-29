@@ -76,10 +76,10 @@ explicitly before deployment. Default mkfs features vary.
 | Transactions and replay | Committed buffer, inode and inode-create records, cancellations, LSN and CRC handling, log wrap and external devices. Read-only replay can tolerate torn tails. Writable recovery can replace a final torn two-sector record when the recovered boundary matches exactly. |
 | Deferred work | Packed EFI32 and EFI64 with checked free ranges, CUI increment/decrement and RUI map/unmap (including shared) for written regular data when inode maps prove the prior tree state. Limited to 128 extents per intent and 4096 pending extents. Pending quota work, overlapping changes to one tree, COW staging, conversion, BUI, XMI and ATTRI can prevent recovery. |
 | Allocation | New 64-inode chunks, reclamation of unused 32-inode halves with `trim_inode_clusters`, multilevel free-space and inode trees, BMBT growth and shrink, sparse and unwritten ranges, partial writes, truncate, hole punching and fallocate. Repacking is bounded to 1020 extra AG tree blocks and 4096 BMBT blocks per level. |
-| Namespace | UTF-8 string API, regular files, directories, inline symlinks, hard links and atomic rename with optional replacement. Shortform, block, leaf and one node level of directory indexes with one free-space block. |
+| Namespace | UTF-8 string API, regular files, directories, inline symlinks, hard links and atomic rename with optional replacement, exchange and privileged 0:0 whiteout creation. Shortform, block, leaf and one node level of directory indexes with one free-space block. |
 | Attributes | Shortform and one attribute leaf in one contiguous mapping. Remote values up to 64 KiB. No general attribute node tree. |
 | Sharing | Reflink of written data, copy-on-write updates, multilevel refcount and reverse-map trees. No pending Linux COW staging reservations. |
-| Quotas | Checked user, group and project quotas with first allocation, transfers, block and inode hard limits. No grace timers, project inheritance or realtime quotas. |
+| Quotas | Checked user, group and project quotas with first allocation, transfers, block and inode hard and soft limits, expiration timers and project inheritance. No realtime quotas. |
 | Growth and repair | `grow` extends a pre-expanded device by up to 128 whole AGs. On clean copies, `repair_counters` recomputes totals, replaces damaged secondary checksums with matching geometry and UUID, and reconstructs checksum-damaged single-leaf cntbt and finobt roots from valid bnobt and inobt trees. Ambiguous identities, damaged primary trees and conflicting valid records require offline investigation. |
 | Realtime | Read direct extents and create or replace a whole realtime file with `replace_realtime`. Classic layout, up to 1024 bitmap pages, multiple summary pages, 1–4096 blocks per extent. Requires contiguous allocation without quotas, reflink or reverse maps. Ordinary edits reject realtime files. |
 
@@ -95,8 +95,19 @@ The native writer stages up to 64 MiB by default, including metadata.
 `RootVolume::set_staging_limit` adjusts the budget per mount. The log still
 has to fit the metadata and the copy-on-write data needs free space. The
 live log and replay overlay each have a 128 MiB limit. Mount runs full
-validation. Classic commits snapshot and repack touched groups only. Growth,
-quotas, realtime and shared ownership can still require full verification.
+validation. Classic commits snapshot and repack touched groups only. Quota deltas read
+the old and new states of changed inodes, including deletion and reuse in
+one transaction. Growth, realtime and shared ownership can still require
+full verification.
+
+For a trusted wall clock, use `transaction_at(unix_seconds, |edit| ...)`.
+Without a clock, starting a grace period or checking an active deadline
+fails with `UnsupportedVersion`. Decreasing usage below the limit resets
+the timer. The caller must restrict quota administration to privileged
+operations. `set_project_inheritance` requires an empty directory on
+a project quota volume. Descendant directories inherit the policy. A
+link or move into a directory enforcing another project returns
+`CrossProject`.
 
 Any number of producers can assemble owned `WriteBatch` groups independently.
 A kernel can submit them to its own commit task using `WriteBatch::commit`.
@@ -135,7 +146,7 @@ copies this crate to a temporary directory to isolate workspace dependencies.
   `ELYSIA_XFS_LINUX_TEST=1 bash tests/quota_rt.sh` for the extra quota and
   realtime device scenarios.
 - `tests/fuse/run.sh` targets a disposable hosted runner only. It mounts
-  the Rust implementation through FUSE. Independent jobs check five regressions and attempt the xfstests auto
+  the Rust implementation through FUSE. Independent jobs check seven regressions and attempt the xfstests auto
   group with a 15-minute budget. This exercises the adapter as well as the
   writer. Kernel XFS ioctls, a full xfstests pass and guest boot are separate
   requirements. Treat skips, failures and timeouts explicitly.

@@ -173,6 +173,7 @@ pub(crate) struct Batch {
     pub(crate) limit: usize,
     cursor: Cursor,
     pub(crate) reusable: bool,
+    pub(crate) quota_inodes: alloc::collections::BTreeSet<u64>,
     pub(crate) pinned: alloc::collections::BTreeSet<u64>,
     pub(crate) freed: Vec<(u64, u64)>,
 }
@@ -228,6 +229,7 @@ impl Batch {
             rt: None,
             buffer_types: BTreeMap::new(),
             deferred: Default::default(),
+            quota_inodes: Default::default(),
             pinned: Default::default(),
             freed: Vec::new(),
             base,
