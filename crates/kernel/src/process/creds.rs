@@ -61,6 +61,20 @@ impl Credentials {
         self.securebits = prctl::personality::clear_keepcaps_on_exec(self.securebits);
     }
 
+    pub fn apply_exec_ids(&mut self, euid: u32, suid: u32, egid: u32, sgid: u32) {
+        use prctl::personality::{ExecCapTransition, resolve_exec_cap_transition};
+        let old_euid: u32 = self.euid.into();
+        self.euid = Uid::new(euid);
+        self.suid = Uid::new(suid);
+        self.egid = Gid::new(egid);
+        self.sgid = Gid::new(sgid);
+        match resolve_exec_cap_transition(old_euid, euid, self.securebits) {
+            ExecCapTransition::GrantRoot => self.caps = Capabilities::new_root(),
+            ExecCapTransition::DropRoot => self.caps = Capabilities::new_empty(),
+            ExecCapTransition::Keep => {}
+        }
+    }
+
     pub fn uid(&self) -> Uid {
         self.uid
     }
