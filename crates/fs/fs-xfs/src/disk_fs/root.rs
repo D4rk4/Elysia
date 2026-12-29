@@ -7,6 +7,7 @@ type Result<T> = core::result::Result<T, XfsError>;
 /// owned and its flush must reach stable media. Use disposable images only.
 pub struct RootVolume<D: XfsBlockDevice> {
     fs: Option<DiskXfs<D>>,
+    pins: BTreeMap<u64, u32>,
 }
 
 /// Scoped transaction. Even an ignored mutation error aborts the transaction.
@@ -20,11 +21,23 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     /// checkpointing recoverable transactions. Refuse deferred operations.
     pub fn mount(dev: D) -> Result<Self> {
         let mut fs = DiskXfs::mount(dev)?;
-        fs.check_profile()?;
+        let orphans = fs.check_profile()?;
         fs.dev.inner.flush()?;
         fs.dev.begin(fs.sb, &fs.sb_raw, true)?;
         fs.read_only = false;
-        Ok(Self { fs: Some(fs) })
+        let mut v = Self {
+            fs: Some(fs),
+            pins: BTreeMap::new(),
+        };
+        if !orphans.is_empty() {
+            v.transaction(|edit| {
+                for i in orphans {
+                    edit.fs.reap(i)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(v)
     }
 
     /// Access reads without exposing any mutable DiskXfs escape hatch.
@@ -42,6 +55,7 @@ impl<D: XfsBlockDevice> RootVolume<D> {
         let backup = (fs.sb, fs.sb_raw, fs.ags.clone());
         let build = (|| {
             fs.dev.batch = Some(fs.dev.begin(fs.sb, &fs.sb_raw, false)?);
+            fs.dev.batch.as_mut().unwrap().pinned = self.pins.keys().copied().collect();
             let mut edit = Edit {
                 fs: &mut fs,
                 failure: None,
@@ -98,6 +112,10 @@ impl<D: XfsBlockDevice> RootVolume<D> {
     }
     /// Ensure all acknowledged writes are on disk before releasing the device.
     pub fn unmount(mut self) -> Result<D> {
+        for ino in self.pins.keys().copied().collect::<Vec<_>>() {
+            self.pins.insert(ino, 1);
+            self.close(ino)?;
+        }
         self.sync()?;
         Ok(self.fs.take().unwrap().into_device())
     }
@@ -185,7 +203,8 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
     pub(super) fn ongoing(&self) -> bool {
         self.dev.batch.as_ref().is_some_and(|b| b.reusable)
     }
-    fn check_profile(&self) -> Result<()> {
+    fn check_profile(&self) -> Result<alloc::collections::BTreeSet<u64>> {
+        let mut orphans = alloc::collections::BTreeSet::new();
         let sb = &self.sb;
         if !self.dev.native
             || sb.blocksize != 4096
@@ -215,8 +234,28 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             }
             let mut agi = [0; 512];
             self.dev.read_bytes(base + 1024, &mut agi)?;
-            if agi[40..296].iter().any(|&b| b != 255) {
-                return Err(XfsError::UnsupportedVersion);
+            for bucket in 0..64 {
+                let mut next = read_be_u32(&agi, 40 + 4 * bucket);
+                while next != NULLAGINO {
+                    let ino =
+                        (u64::from(ag.seqno) << (self.agblklog + self.inopblog)) | u64::from(next);
+                    if next as usize % 64 != bucket
+                        || next / 8 >= ag.length
+                        || !orphans.insert(ino)
+                        || orphans.len() > 4096
+                    {
+                        return Err(XfsError::InvalidGeometry);
+                    }
+                    self.validate_inode(ino, true)?;
+                    let di = self.read_inode(ino)?;
+                    if di.nlink != 0 || di.ftype() != FileType::Regular {
+                        return Err(XfsError::UnsupportedVersion);
+                    }
+                    let mut raw = [0; 512];
+                    self.dev
+                        .read_bytes(self.ino_to_byte_offset(ino)?, &mut raw)?;
+                    next = read_be_u32(&raw, 96);
+                }
             }
             let cnt = load_alloc_btree(
                 &self.dev,
@@ -240,9 +279,13 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             }
         }
         self.fsck_invariants()?;
-        self.check_user_inode(self.sb.rootino)
+        self.check_user_inode(self.sb.rootino)?;
+        Ok(orphans)
     }
     fn check_user_inode(&self, ino: u64) -> Result<()> {
+        self.validate_inode(ino, self.pinned(ino))
+    }
+    fn validate_inode(&self, ino: u64, orphan: bool) -> Result<()> {
         if [64, 72, 160, 168, 232]
             .iter()
             .any(|&o| read_be_u64(&self.sb_raw, o) == ino)
@@ -259,7 +302,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             return Err(XfsError::NotFound);
         }
         let di = self.read_inode(ino)?;
-        if di.nlink == 0
+        if (di.nlink == 0 && !orphan)
             || !matches!(di.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
             || (di.forkoff != 0
                 && di.aformat != 1
@@ -355,5 +398,76 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             return Ok((fsb, idx));
         }
         Err(XfsError::NoSpace)
+    }
+}
+
+impl<D: XfsBlockDevice> RootVolume<D> {
+    /// Hold a regular inode for one open description, even after unlink.
+    pub fn pin(&mut self, ino: u64) -> Result<()> {
+        let fs = self.view()?;
+        fs.check_user_inode(ino)?;
+        if fs.getattr(ino)?.ftype != FileType::Regular {
+            return Err(XfsError::InvalidFileType);
+        }
+        let count = self.pins.entry(ino).or_default();
+        *count = count.checked_add(1).ok_or(XfsError::Overflow)?;
+        Ok(())
+    }
+    /// Drop an open description. Last close of an orphan reclaims it in a
+    /// transaction together with the AGI unlinked-list update.
+    pub fn close(&mut self, ino: u64) -> Result<()> {
+        let count = self.pins.get_mut(&ino).ok_or(XfsError::NotFound)?;
+        if *count > 1 {
+            *count -= 1;
+            return Ok(());
+        }
+        if self.view()?.getattr(ino)?.nlink == 0 {
+            self.transaction(|e| {
+                e.fs.dev.batch.as_mut().unwrap().pinned.remove(&ino);
+                e.fs.reap(ino)
+            })?;
+        }
+        self.pins.remove(&ino);
+        Ok(())
+    }
+}
+impl<D: XfsBlockDevice> DiskXfs<D> {
+    fn reap(&mut self, ino: u64) -> Result<()> {
+        let di = self.read_inode(ino)?;
+        if di.nlink != 0 || di.ftype() != FileType::Regular {
+            return Err(XfsError::InvalidGeometry);
+        }
+        for e in self.load_data_extents(&di)? {
+            self.free_blocks_fsbno(e.start_block, u64::from(e.block_count))?;
+        }
+        self.free_inode(ino)?;
+        self.log_txn(ino, b"close")
+    }
+    pub(super) fn pinned(&self, ino: u64) -> bool {
+        self.dev
+            .batch
+            .as_ref()
+            .is_some_and(|b| b.pinned.contains(&ino))
+    }
+    // Rebuild all 64 buckets from the live pin set. Startup has already
+    // validated and reclaimed orphaned inodes from the previous mount.
+    pub(super) fn link_orphans(&mut self, agno: usize, agi: &mut [u8]) -> Result<()> {
+        let pins = self.dev.batch.as_ref().unwrap().pinned.clone();
+        let mask = (1u64 << (self.agblklog + self.inopblog)) - 1;
+        for ino in pins {
+            if self.ino_to_ag(ino)? != agno || self.read_inode(ino)?.nlink != 0 {
+                continue;
+            }
+            let agino = (ino & mask) as u32;
+            let head = 40 + (agino as usize % 64) * 4;
+            let off = self.ino_to_byte_offset(ino)?;
+            let mut raw = [0; 512];
+            self.dev.read_bytes(off, &mut raw)?;
+            raw[96..100].copy_from_slice(&agi[head..head + 4]);
+            xfs_write_crc(&mut raw, XFS_DINODE_CRC_OFFSET);
+            self.dev.write_bytes(off, &raw)?;
+            agi[head..head + 4].copy_from_slice(&agino.to_be_bytes());
+        }
+        Ok(())
     }
 }

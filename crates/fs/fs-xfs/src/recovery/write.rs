@@ -156,6 +156,7 @@ pub(crate) struct Batch {
     bytes: usize,
     cursor: Cursor,
     pub(crate) reusable: bool,
+    pub(crate) pinned: alloc::collections::BTreeSet<u64>,
     pub(crate) freed: Vec<(u64, u64)>,
 }
 
@@ -206,6 +207,7 @@ impl Batch {
         Self {
             cursor,
             reusable: true,
+            pinned: Default::default(),
             freed: Vec::new(),
             base,
             length: u64::from(cursor.capacity) * 512,

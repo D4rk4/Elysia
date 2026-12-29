@@ -492,3 +492,108 @@ fn rootfs_alloc_tree_split_reclaim_and_full_device() {
         .fsck_invariants()
         .unwrap();
 }
+
+#[test]
+fn rootfs_concurrent_readers_cache_invalidation() {
+    use fs_xfs::block_dev::CachedDevice;
+    use std::sync::RwLock;
+    let mut v = RootVolume::mount(CachedDevice::new(trace().dev, 4).unwrap()).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(root, "state", 0o600)?;
+            e.write(i, 0, &[1; 7000])?;
+            Ok(i)
+        })
+        .unwrap();
+    let shared = RwLock::new(v);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..20 {
+                    let lock = shared.read().unwrap();
+                    let bytes = lock.view().unwrap().read(ino, 0, 7000).unwrap();
+                    assert!(bytes == [1; 7000] || bytes == [2; 7000]);
+                }
+            });
+        }
+        shared
+            .write()
+            .unwrap()
+            .transaction(|e| e.write(ino, 0, &[2; 7000]))
+            .unwrap();
+    });
+    let device = shared.into_inner().unwrap().unmount().unwrap().into_inner();
+    assert_eq!(
+        DiskXfs::mount(device).unwrap().read(ino, 0, 7000).unwrap(),
+        [2; 7000]
+    );
+}
+
+#[test]
+fn rootfs_shutdown_after_ambiguous_flush() {
+    struct Failed {
+        disk: MemBlockDevice,
+        barriers: u32,
+    }
+    impl XfsBlockDevice for &mut Failed {
+        fn size_bytes(&self) -> u64 {
+            self.disk.size_bytes()
+        }
+        fn read_bytes(&self, off: u64, out: &mut [u8]) -> Result<(), XfsError> {
+            self.disk.read_bytes(off, out)
+        }
+        fn write_bytes(&mut self, off: u64, b: &[u8]) -> Result<(), XfsError> {
+            self.disk.write_bytes(off, b)
+        }
+        fn flush(&mut self) -> Result<(), XfsError> {
+            self.barriers += 1;
+            if self.barriers == 4 {
+                return Err(XfsError::InvalidLogRecord);
+            }
+            Ok(())
+        }
+    }
+    let mut dev = Failed {
+        disk: trace().dev,
+        barriers: 0,
+    };
+    let mut v = RootVolume::mount(&mut dev).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    assert!(v.transaction(|e| e.create(root, "saved", 0o600)).is_err());
+    assert!(v.is_shutdown());
+    assert!(v.sync().is_err() && v.view().is_err());
+    let v = RootVolume::mount(dev.disk).unwrap();
+    assert!(v.view().unwrap().lookup(root, "saved").is_ok());
+}
+
+#[test]
+fn rootfs_last_close_and_interrupted_unlink() {
+    let mut t = trace();
+    let mut v = RootVolume::mount(&mut t).unwrap();
+    let root = v.view().unwrap().superblock().rootino;
+    let before = v.view().unwrap().statfs().fdblocks;
+    let ino = v
+        .transaction(|e| {
+            let i = e.create(root, "gone", 0o600)?;
+            e.write(i, 0, b"keep")?;
+            Ok(i)
+        })
+        .unwrap();
+    v.pin(ino).unwrap();
+    v.pin(ino).unwrap();
+    v.transaction(|e| e.unlink(root, "gone")).unwrap();
+    v.close(ino).unwrap();
+    v.transaction(|e| e.write(ino, 4, b"!")).unwrap();
+    assert_eq!(v.view().unwrap().read(ino, 0, 9).unwrap(), b"keep!");
+    assert_eq!(
+        v.view().unwrap().lookup(root, "gone"),
+        Err(XfsError::NotFound)
+    );
+    let crashed = v.view().unwrap().device().dev.clone();
+    v.close(ino).unwrap();
+    assert_eq!(v.view().unwrap().statfs().fdblocks, before);
+    let fs = RootVolume::mount(crashed).unwrap();
+    assert_eq!(fs.view().unwrap().statfs().fdblocks, before);
+    fs.view().unwrap().fsck_invariants().unwrap();
+}

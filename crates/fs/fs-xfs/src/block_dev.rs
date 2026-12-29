@@ -180,3 +180,92 @@ impl XfsBlockDevice for FileBlockDevice {
         self.file.sync_all().map_err(|_| XfsError::InvalidGeometry)
     }
 }
+
+/// Bounded, direct-mapped read cache with write-through invalidation. Reads
+/// fetch 4 KiB only on first access. Never acknowledges a flush on its own.
+/// A kernel can put the volume behind its own lock. The std version also
+/// supports shared readers.
+pub struct CachedDevice<D> {
+    inner: D,
+    slots: Vec<CacheSlot>,
+}
+type Page = Option<(u64, alloc::boxed::Box<[u8; 4096]>)>;
+#[cfg(feature = "std")]
+type CacheSlot = std::sync::Mutex<Page>;
+#[cfg(not(feature = "std"))]
+type CacheSlot = core::cell::RefCell<Page>;
+
+impl<D: XfsBlockDevice> CachedDevice<D> {
+    /// Budget in pages. A zero budget turns caching off.
+    pub fn new(inner: D, pages: usize) -> Result<Self, XfsError> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(pages)
+            .map_err(|_| XfsError::NoSpace)?;
+        slots.resize_with(pages, CacheSlot::default);
+        Ok(Self { inner, slots })
+    }
+    /// Drop all cached reads. All writes have already reached the device.
+    pub fn into_inner(self) -> D {
+        self.inner
+    }
+    fn update<T>(
+        &self,
+        page: u64,
+        op: impl FnOnce(&mut Page) -> Result<T, XfsError>,
+    ) -> Result<T, XfsError> {
+        let slot = &self.slots[page as usize % self.slots.len()];
+        #[cfg(feature = "std")]
+        let mut entry = slot.lock().map_err(|_| XfsError::InvalidGeometry)?;
+        #[cfg(not(feature = "std"))]
+        let mut entry = slot
+            .try_borrow_mut()
+            .map_err(|_| XfsError::InvalidGeometry)?;
+        op(&mut entry)
+    }
+}
+impl<D: XfsBlockDevice> XfsBlockDevice for CachedDevice<D> {
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
+    }
+    fn read_bytes(&self, offset: u64, mut out: &mut [u8]) -> Result<(), XfsError> {
+        check_io_bounds(offset, out.len(), self.size_bytes())?;
+        if self.slots.is_empty() {
+            return self.inner.read_bytes(offset, out);
+        }
+        let mut pos = offset;
+        while !out.is_empty() {
+            let page = pos / 4096;
+            let at = (pos % 4096) as usize;
+            let n = (4096 - at).min(out.len());
+            self.update(page, |slot| {
+                if slot.as_ref().map(|(p, _)| *p) != Some(page) {
+                    let mut data = alloc::boxed::Box::new([0; 4096]);
+                    let len = (self.inner.size_bytes() - page * 4096).min(4096) as usize;
+                    self.inner.read_bytes(page * 4096, &mut data[..len])?;
+                    *slot = Some((page, data));
+                }
+                out[..n].copy_from_slice(&slot.as_ref().unwrap().1[at..at + n]);
+                Ok(())
+            })?;
+            pos += n as u64;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+    fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), XfsError> {
+        let end = check_io_bounds(offset, data.len(), self.size_bytes())?;
+        if !self.slots.is_empty() && !data.is_empty() {
+            for p in offset / 4096..=(end - 1) / 4096 {
+                self.update(p, |slot| {
+                    *slot = None;
+                    Ok(())
+                })?;
+            }
+        }
+        self.inner.write_bytes(offset, data)
+    }
+    fn flush(&mut self) -> Result<(), XfsError> {
+        self.inner.flush()
+    }
+}

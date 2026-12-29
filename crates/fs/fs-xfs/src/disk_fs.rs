@@ -1455,7 +1455,7 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
         self.write_inode(&parent)?;
 
         target.nlink = target.nlink.saturating_sub(1);
-        if target.nlink == 0 || target_ftype == FileType::Directory {
+        if (target.nlink == 0 && !self.pinned(target_ino)) || target_ftype == FileType::Directory {
             if target_ftype == FileType::Regular
                 || (target_ftype == FileType::Directory && target.format != 1)
             {
@@ -1530,7 +1530,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     }
                     old_parent.nlink = old_parent.nlink.saturating_sub(1);
                 }
-                if victim_di.nlink > 1 && victim_ftype != FileType::Directory {
+                if (victim_di.nlink > 1 || self.pinned(victim_ino))
+                    && victim_ftype != FileType::Directory
+                {
                     victim_di.nlink -= 1;
                     self.write_inode(&victim_di)?;
                 } else {
@@ -1618,7 +1620,9 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
                     }
                     new_parent.nlink = new_parent.nlink.saturating_sub(1);
                 }
-                if victim_di.nlink > 1 && victim_ftype != FileType::Directory {
+                if (victim_di.nlink > 1 || self.pinned(victim_ino))
+                    && victim_ftype != FileType::Directory
+                {
                     victim_di.nlink -= 1;
                     self.write_inode(&victim_di)?;
                 } else {
@@ -2393,6 +2397,10 @@ impl<D: XfsBlockDevice> DiskXfs<D> {
             agi[328..332].copy_from_slice(&ag.finobt_root.to_be_bytes());
             agi[332..336].copy_from_slice(&ag.finobt_level.to_be_bytes());
         }
+        if self.ongoing() {
+            self.link_orphans(agno, &mut agi)?;
+        }
+        let ag = &self.ags[agno];
         xfs_write_crc(&mut agi, XFS_AGI_CRC_OFFSET);
 
         // Encode AGFL sector.

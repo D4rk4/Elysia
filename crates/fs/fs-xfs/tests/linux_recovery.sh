@@ -39,7 +39,11 @@ check_image() {
     cargo run --offline --quiet --example check_recovery -- "$1" "$2" > "$work/result"
 }
 mount_image() {
-    mount -t xfs -o "loop,nodev,nosuid,noexec,noatime,$2" "$1" "$mnt"
+    echo "Mounting ${1##*/} $2"
+    if ! mount -t xfs -o "loop,nodev,nosuid,noexec,noatime,$2" "$1" "$mnt"; then
+        dmesg | grep 'XFS (loop' | tail -25 >&2 || true
+        return 1
+    fi
 }
 
 truncate -s 512M "$source_img"
@@ -122,6 +126,9 @@ echo "PASS linux_recovery: Elysia and Linux recovered the same rename and file c
 
 # Reverse direction: the writer stops just after the commit barrier. Only
 # Linux may checkpoint this copy. A stale empty root must become nonempty.
+# A new inode isolates each case from a lazily detached loop device.
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
 mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
 cargo run --offline --quiet --example populate_image -- "$oracle"
 mount_image "$oracle" ro,norecovery
@@ -134,6 +141,9 @@ xfs_repair -n "$oracle"
 echo "PASS linux_recovery: Linux replayed the Elysia buffer transaction"
 
 # Reusable writable mount, directory growth and inode chunk allocation.
+# A new inode isolates each case from a lazily detached loop device.
+rm -f -- "$oracle"
+truncate -s 512M "$oracle"
 mkfs.xfs -f -q "${geometry[@]}" -m "$meta" -i "$inode" "$oracle"
 cargo run --offline --release --quiet --example rootfs -- "$oracle"
 xfs_repair -n "$oracle"
